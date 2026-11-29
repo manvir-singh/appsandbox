@@ -107,6 +107,8 @@ static inline AsbGamepadState asb_gamepad_state(const InputPacket *packet)
 /* A QUERY with this bit accepts pixel RLE on the frame stream, independently
  * of GPU sharing. Legacy peers continue to exchange raw pixel payloads. */
 #define DISPLAY_GPU_CAP_FRAME_RLE 32u
+/* The same wire bit in CAPS identifies a PQ-encoded shared texture. */
+#define DISPLAY_GPU_COLOR_PQ 32u
 #define ASB_FRAME_RLE_FLAG 0x80000000u /* high bit of the wire payload length */
 /* The sequence high bit advertises that a stream-only guest accepts a QUERY
  * carrying just FRAME_RLE. Older viewers ignore the frame sequence. This

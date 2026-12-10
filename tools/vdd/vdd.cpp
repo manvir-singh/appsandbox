@@ -98,30 +98,74 @@ static void VddWrite16(BYTE* data, UINT value)
     data[1] = (BYTE)(value >> 8);
 }
 
+static UINT VddPixelClock(const ResolutionEntry& mode)
+{
+    return (UINT)(((UINT64)(mode.width + 160) * (mode.height + 30) * mode.refresh + 5000) / 10000);
+}
+
+static UINT VddDefaultRefresh(const VDD_DEVICE_CONTEXT* ctx)
+{
+    return ctx->monitorEdid.size ? 60 : DISPLAY_MAX_REFRESH;
+}
+
+static UINT VddBuildModes(ResolutionEntry* modes, const ResolutionEntry& preferred, BOOL matchWindow)
+{
+    UINT count = 0;
+    modes[count++] = preferred;
+    if (preferred.refresh != DISPLAY_MAX_REFRESH)
+        modes[count++] = { preferred.width, preferred.height, DISPLAY_MAX_REFRESH };
+    if (preferred.refresh != 60)
+        modes[count++] = { preferred.width, preferred.height, 60 };
+    if (matchWindow) return count;
+    for (const ResolutionEntry& size : g_SupportedResolutions) {
+        if (size.width == preferred.width && size.height == preferred.height) continue;
+        for (UINT refresh : g_SupportedRefreshRates)
+            modes[count++] = { size.width, size.height, refresh };
+    }
+    return count;
+}
+
+static BOOL VddWriteDetailedTiming(BYTE* dtd, const ResolutionEntry& mode)
+{
+    UINT clock = VddPixelClock(mode);
+    if (mode.width > 4095 || mode.height > 4095 || clock > 65535) return FALSE;
+    ZeroMemory(dtd, 18);
+    VddWrite16(dtd, clock);
+    dtd[2] = (BYTE)mode.width;
+    dtd[3] = 160;
+    dtd[4] = (BYTE)((mode.width >> 8) << 4);
+    dtd[5] = (BYTE)mode.height;
+    dtd[6] = 30;
+    dtd[7] = (BYTE)((mode.height >> 8) << 4);
+    dtd[8] = 48;
+    dtd[9] = 32;
+    dtd[10] = 0x35;
+    dtd[17] = 0x1e;
+    return TRUE;
+}
+
 static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, BOOL hdr)
 {
     UINT blocks = (count + 4) / 5;
-    UINT width = modes[0].width, height = modes[0].height;
-    UINT clock = (UINT)((UINT64)(width + 160) * (height + 30) * modes[0].refresh / 10000);
     ZeroMemory(edid, VDD_EDID_BYTES);
     memcpy(edid, VDD_EDID, sizeof(VDD_EDID));
-    BYTE* dtd = edid + 54;
-    ZeroMemory(dtd, 18);
-    if (width <= 4095 && height <= 4095 && clock <= 65535) {
-        VddWrite16(dtd, clock);
-        dtd[2] = (BYTE)width;
-        dtd[3] = 160;
-        dtd[4] = (BYTE)((width >> 8) << 4);
-        dtd[5] = (BYTE)height;
-        dtd[6] = 30;
-        dtd[7] = (BYTE)((height >> 8) << 4);
-        dtd[8] = 48;
-        dtd[9] = 32;
-        dtd[10] = 0x35;
-        dtd[17] = 0x1e;
-    } else {
-        dtd[3] = 0x10;
-        edid[24] &= ~2;
+    const ResolutionEntry fast = { VDD_WIDTH, VDD_HEIGHT, DISPLAY_MAX_REFRESH };
+    const ResolutionEntry& preferred = modes[0];
+    if (!VddWriteDetailedTiming(edid + 54, preferred)) {
+        VddWriteDetailedTiming(edid + 54, fast);
+        edid[24] &= ~2; /* DisplayID carries the full preferred timing. */
+    } else if (preferred.width != fast.width || preferred.height != fast.height ||
+               preferred.refresh != fast.refresh) {
+        VddWriteDetailedTiming(edid + 72, fast);
+    }
+    /* Large modes can exceed the base range descriptor's 510 kHz or 2550 MHz
+       fields. In that case the explicit DisplayID timings describe the limits. */
+    for (UINT i = 0; i < count; ++i) {
+        if ((modes[i].height + 30) * modes[i].refresh > 510000 || VddPixelClock(modes[i]) > 255000) {
+            ZeroMemory(edid + 108, 18);
+            edid[111] = 0x10;
+            break;
+        }
     }
     if (hdr) {
         static const BYTE chromaticity[] = { 0x78, 0xb1, 181, 74, 43, 204, 33, 11, 80, 84 };
@@ -152,9 +196,9 @@ static UINT VddBuildEdid(BYTE* edid, const ResolutionEntry* modes, UINT count, B
         ext[7] = (BYTE)(entries * 20);
         for (UINT n = 0; n < entries; ++n, ++index) {
             BYTE* timing = ext + 8 + n * 20;
-            width = modes[index].width;
-            height = modes[index].height;
-            clock = (UINT)((UINT64)(width + 160) * (height + 30) * modes[index].refresh / 10000) - 1;
+            UINT width = modes[index].width;
+            UINT height = modes[index].height;
+            UINT clock = VddPixelClock(modes[index]) - 1;
             VddWrite16(timing, clock);
             timing[2] = (BYTE)(clock >> 16);
             timing[3] = index ? 0 : 0x80;
@@ -254,11 +298,11 @@ static UINT VddTargetResolutions(IDDCX_MONITOR monitor, ResolutionEntry* modes)
     UINT count = 0;
     for (UINT i = 0; i < context->modeCount; ++i) {
         ResolutionEntry mode = context->modes[i];
-        if (!gpu && mode.refresh > 60) continue;
+        if (!gpu && mode.refresh > VddDefaultRefresh(context->pContext)) continue;
         if (full || (mode.width <= VDD_WIDTH && mode.height <= VDD_HEIGHT))
             modes[count++] = mode;
     }
-    if (!count) modes[count++] = { VDD_WIDTH, VDD_HEIGHT };
+    if (!count) modes[count++] = { VDD_WIDTH, VDD_HEIGHT, VddDefaultRefresh(context->pContext) };
     return count;
 }
 
@@ -316,7 +360,9 @@ static BOOL VddSendFrame(VDD_SWAP_PROC* proc, const D3D11_MAPPED_SUBRESOURCE& ma
     header.width = proc->width;
     header.height = proc->height;
     header.stride = proc->stride;
-    header.frame_seq = ASB_FRAME_SEQ_RLE_CAPABLE | ++proc->frameSeq;
+    /* Cached keepalives carry the same desktop sequence as the original frame. */
+    header.frame_seq = ASB_FRAME_SEQ_RLE_CAPABLE | proc->desktopFrameSeq;
+    ++proc->frameSeq;
     if (!count || total >= fullSize) {
         regions[0] = { 0, 0, (LONG)proc->width, (LONG)proc->height };
         regionCount = 1;
@@ -760,8 +806,9 @@ static BOOL VddSendGpuPacket(VDD_SWAP_PROC* proc, UINT type, HRESULT status, UIN
     if (type == DISPLAY_GPU_CAPS) {
         packet.reserved = proc->pOwner->hDisplayWork ? DISPLAY_GPU_CAP_RESIZE : 0;
         packet.reserved |= DISPLAY_GPU_CAP_SNAPSHOT;
-        if (proc->pOwner->hDisplayWork && !asb_transport_is_ivshmem()) {
-            packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
+        /* The built-in monitor owns its refresh rate even when its size follows the window. */
+        if (proc->pOwner->monitorEdid.size && proc->pOwner->hDisplayWork && !asb_transport_is_ivshmem()) {
+            packet.reserved |= DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_REFRESH_240;
             packet.handle = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->modes[0].refresh;
         }
         packet.slot = WdfObjectGet_MonitorContextWrapper(proc->hMonitor)->matchWindow
@@ -1747,7 +1794,7 @@ static void VddFinishInit(VDD_DEVICE_CONTEXT* ctx)
 /* ========================================================================= */
 
 static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
-    UINT width = VDD_WIDTH, UINT height = VDD_HEIGHT, BOOL matchWindow = FALSE, UINT refresh = 60,
+    UINT width = VDD_WIDTH, UINT height = VDD_HEIGHT, BOOL matchWindow = FALSE, UINT refresh = 0,
     BOOL hdr = FALSE)
 {
     VddLog("CreateMonitor: entered (ctx=%p, adapter=%p)", (void*)ctx, (void*)ctx->hAdapter);
@@ -1757,14 +1804,7 @@ static NTSTATUS VddCreateMonitor(VDD_DEVICE_CONTEXT* ctx,
     monitorInfo.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
     monitorInfo.ConnectorIndex = 0;
     ResolutionEntry modes[VDD_MAX_MODES] = {};
-    UINT modeCount = 1;
-    modes[0] = { width, height, refresh };
-    if (!matchWindow) {
-        for (UINT i = 0; i < g_NumResolutions; ++i) {
-            if (g_SupportedResolutions[i].width != width || g_SupportedResolutions[i].height != height)
-                modes[modeCount++] = g_SupportedResolutions[i];
-        }
-    }
+    UINT modeCount = VddBuildModes(modes, { width, height, refresh ? refresh : VddDefaultRefresh(ctx) }, matchWindow);
     BYTE edid[VDD_EDID_BYTES];
 
     monitorInfo.MonitorDescription.Size     = sizeof(monitorInfo.MonitorDescription);
@@ -1889,16 +1929,17 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
         matchWindow = request.slot == DISPLAY_SIZE_WINDOW;
         width = request.width;
         height = request.height;
-        refresh = matchWindow && request.handle ? (UINT)request.handle : 60;
+        refresh = ctx->monitorEdid.size && matchWindow && request.handle
+            ? (UINT)request.handle : VddDefaultRefresh(ctx);
         recreate = refresh != mon->modes[0].refresh || matchWindow != mon->matchWindow ||
             (matchWindow && (width != mon->modes[0].width || height != mon->modes[0].height));
-    } else if ((!memory && !available && (mon->matchWindow || refresh > 60)) || (!fullModes &&
+    } else if ((!memory && !available && (mon->matchWindow || refresh > VddDefaultRefresh(ctx))) || (!fullModes &&
         ((proc && (proc->width > VDD_WIDTH || proc->height > VDD_HEIGHT)) ||
          (!proc && (width > VDD_WIDTH || height > VDD_HEIGHT))))) {
         matchWindow = FALSE;
         width = VDD_WIDTH;
         height = VDD_HEIGHT;
-        refresh = 60;
+        refresh = VddDefaultRefresh(ctx);
         recreate = TRUE;
     }
     ResolutionEntry previous = mon->modes[0];
@@ -1928,7 +1969,7 @@ static void VddUpdateDisplay(VDD_DEVICE_CONTEXT* ctx)
             VddLog("Display: resize failed 0x%08X; restoring monitor", status);
             status = VddCreateMonitor(ctx, available ? previous.width : VDD_WIDTH,
                 available ? previous.height : VDD_HEIGHT, available && previousMatch,
-                available ? previous.refresh : 60);
+                available ? previous.refresh : VddDefaultRefresh(ctx));
         }
         if (ctx->hRecoveryTimer)
             WdfTimerStart(ctx->hRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(NT_SUCCESS(status) ? 5 : 2));

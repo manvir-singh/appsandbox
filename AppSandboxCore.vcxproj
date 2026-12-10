@@ -231,7 +231,7 @@
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="CopyLinuxDisplaySource" AfterTargets="Build">
-    <Copy SourceFiles="$(MSBuildProjectDirectory)\tools\linux\asb_drm\asb_drm_connector.c"
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\tools\linux\asb_drm\asb_drm_connector.c;$(MSBuildProjectDirectory)\tools\linux\asb_drm\asb_drm.h;$(MSBuildProjectDirectory)\tools\linux\agent\display-gpu.c;$(MSBuildProjectDirectory)\src\core\protocol.h"
           DestinationFolder="$(OutDir)resources\linux" SkipUnchangedFiles="true" />
   </Target>
   <ImportGroup Label="ExtensionTargets">

@@ -2334,13 +2334,17 @@ static int generate_vhdx_manifest_ubuntu(const wchar_t *manifest_path,
     }
 
     FILE *f = NULL;
-    if (edid->size) {
-        /* The pinned guest source archive predates monitor EDID support. */
-        wchar_t connector[MAX_PATH], destination[MAX_PATH];
-        swprintf_s(connector, MAX_PATH, L"%s\\linux\\asb_drm_connector.c", res_dir);
-        swprintf_s(destination, MAX_PATH, L"%s\\asb_drm-src\\asb_drm_connector.c", extras);
-        if (!CopyFileW(connector, destination, FALSE)) {
-            asb_log(L"Failed to stage the EDID-capable Linux display driver (error %lu).", GetLastError());
+    /* The pinned archive predates 240 Hz negotiation and monitor EDID support. */
+    static const struct { const wchar_t *name, *dir; } display_sources[] = {
+        { L"asb_drm_connector.c", L"asb_drm-src" }, { L"asb_drm.h", L"asb_drm-src" },
+        { L"display-gpu.c", L"agent-src" }, { L"protocol.h", L"agent-src" },
+    };
+    for (size_t i = 0; i < ARRAYSIZE(display_sources); ++i) {
+        wchar_t source[MAX_PATH], destination[MAX_PATH];
+        swprintf_s(source, MAX_PATH, L"%s\\linux\\%s", res_dir, display_sources[i].name);
+        swprintf_s(destination, MAX_PATH, L"%s\\%s\\%s", extras, display_sources[i].dir, display_sources[i].name);
+        if (!CopyFileW(source, destination, FALSE)) {
+            asb_log(L"Failed to stage Linux display source %s (error %lu).", source, GetLastError());
             return -1;
         }
     }

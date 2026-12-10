@@ -163,7 +163,7 @@ static int asb_probe(struct platform_device *pdev)
 	/* Clamp module params into the supported range. */
 	asb->width   = clamp(width_param,   64u, (unsigned)ASB_MAX_WIDTH);
 	asb->height  = clamp(height_param,  64u, (unsigned)ASB_MAX_HEIGHT);
-	asb->refresh = clamp(refresh_param, 24u, 240u);
+	asb->refresh = clamp(refresh_param, 24u, ASB_MAX_REFRESH);
 	asb->display_width = min(asb->width, 1920u);
 	asb->display_height = min(asb->height, 1080u);
 	asb->display_refresh = min(asb->refresh, 60u);

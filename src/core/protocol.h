@@ -109,6 +109,8 @@ static inline AsbGamepadState asb_gamepad_state(const InputPacket *packet)
 #define DISPLAY_GPU_CAP_FRAME_RLE 32u
 /* The same wire bit in CAPS identifies a PQ-encoded shared texture. */
 #define DISPLAY_GPU_COLOR_PQ 32u
+/* Guests with only CAP_REFRESH accept window-matched rates up to 120 Hz. */
+#define DISPLAY_GPU_CAP_REFRESH_240 64u
 #define ASB_FRAME_RLE_FLAG 0x80000000u /* high bit of the wire payload length */
 /* The sequence high bit advertises that a stream-only guest accepts a QUERY
  * carrying just FRAME_RLE. Older viewers ignore the frame sequence. This
@@ -122,7 +124,13 @@ static inline AsbGamepadState asb_gamepad_state(const InputPacket *packet)
 #define DISPLAY_MAX_WIDTH     7680u
 #define DISPLAY_MAX_HEIGHT    4320u
 #define DISPLAY_MIN_REFRESH   24u
-#define DISPLAY_MAX_REFRESH   120u
+#define DISPLAY_MAX_REFRESH   240u
+
+static inline unsigned int asb_display_max_refresh(uint64_t caps)
+{
+    if (!(caps & DISPLAY_GPU_CAP_REFRESH)) return 0;
+    return (caps & DISPLAY_GPU_CAP_REFRESH_240) ? DISPLAY_MAX_REFRESH : 120u;
+}
 
 #pragma pack(push, 1)
 typedef struct {

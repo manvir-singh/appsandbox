@@ -397,7 +397,7 @@ int display_gpu_connect(struct display_gpu *gpu, int socket_fd,
     if (resize && (query->reserved & DISPLAY_GPU_CAP_RESIZE))
         packet.reserved |= DISPLAY_GPU_CAP_RESIZE;
     if (resize && refresh && (query->reserved & DISPLAY_GPU_CAP_REFRESH)) {
-        packet.reserved |= DISPLAY_GPU_CAP_REFRESH;
+        packet.reserved |= DISPLAY_GPU_CAP_REFRESH | DISPLAY_GPU_CAP_REFRESH_240;
         packet.handle = refresh;
     }
     if (gpu_transfer(socket_fd, &packet, sizeof(packet), true) < 0 ||

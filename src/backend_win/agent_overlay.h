@@ -3,7 +3,7 @@
 
 typedef struct AgentOverlay AgentOverlay;
 
-AgentOverlay *agent_overlay_create(HWND render, HWND notify, UINT take_control_message, UINT fullscreen_message, UINT options_message, UINT64 vm_id);
+AgentOverlay *agent_overlay_create(HWND viewer, UINT take_control_message, UINT fullscreen_message, UINT options_message, UINT64 vm_id);
 void agent_overlay_viewer_options(AgentOverlay *overlay, UINT enabled, UINT checked);
 BOOL agent_overlay_open_files(AgentOverlay *,const AsbHeadlessTarget *);
 void agent_overlay_set_fullscreen(AgentOverlay *overlay, BOOL enabled);

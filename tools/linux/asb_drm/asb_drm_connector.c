@@ -37,6 +37,19 @@
 
 static void put_le16(u8 *p, u16 v) { p[0] = v & 0xff; p[1] = v >> 8; }
 
+static struct drm_display_mode *asb_cvt_mode(struct asb_device *asb, unsigned int width,
+                                             unsigned int height, unsigned int refresh)
+{
+	/* Reduced blanking keeps 1080p at 240 Hz within a base EDID timing. */
+	struct drm_display_mode *m = drm_cvt_mode(&asb->drm, roundup(width, 8), height,
+	                                         refresh, refresh == ASB_MAX_REFRESH, false, false);
+	if (m) {
+		m->hdisplay = width;
+		drm_mode_set_name(m);
+	}
+	return m;
+}
+
 static void asb_fill_dtd(u8 dtd[18], const struct drm_display_mode *m)
 {
 	u16 clk100      = m->clock / 10;                      /* pixel clock / 10 kHz */
@@ -68,13 +81,14 @@ static void asb_fill_dtd(u8 dtd[18], const struct drm_display_mode *m)
 	dtd[12] = 530 & 0xff;
 	dtd[13] = 300 & 0xff;
 	dtd[14] = ((530 >> 8) & 0xf) << 4 | ((300 >> 8) & 0xf);
-	/* Borders + flags: digital separate sync, +H +V polarity. */
-	dtd[17] = 0x18;
+	dtd[17] = 0x18 | ((m->flags & DRM_MODE_FLAG_PHSYNC) ? 2 : 0) |
+	                 ((m->flags & DRM_MODE_FLAG_PVSYNC) ? 4 : 0);
 }
 
 static void asb_build_edid(struct asb_device *asb, u8 *e, bool hdr)
 {
-	struct drm_display_mode m;
+	u8 *name_desc = e + 90, *range = e + 108;
+	struct drm_display_mode *preferred, *fast;
 	int i, sum = 0;
 	const char *name = "AppSandbox";
 
@@ -117,38 +131,38 @@ static void asb_build_edid(struct asb_device *asb, u8 *e, bool hdr)
 	/* Standard timings — all "unused" markers */
 	for (i = 38; i <= 53; i++) e[i] = 0x01;
 
-	/* DTD #1 (bytes 54..71): the preferred mode, computed from CVT. */
-	{
-		struct drm_display_mode *cvt = drm_cvt_mode(NULL, asb->width,
-		                                            asb->height,
-		                                            asb->refresh,
-		                                            false, false, false);
-		if (cvt) {
-			m = *cvt;
-			drm_mode_destroy(NULL, cvt);
-			asb_fill_dtd(&e[54], &m);
-		}
+	/* Publish both the configured timing and a selectable 1080p240 timing. */
+	preferred = asb_cvt_mode(asb, asb->width, asb->height, asb->refresh);
+	fast = asb_cvt_mode(asb, ASB_DEFAULT_WIDTH, ASB_DEFAULT_HEIGHT, ASB_MAX_REFRESH);
+	e[75] = 0x10; /* unused descriptor if the preferred mode is already 1080p240 */
+	if (preferred && preferred->hdisplay <= 4095 && preferred->vdisplay <= 4095 &&
+	    preferred->clock / 10 <= 65535) {
+		asb_fill_dtd(&e[54], preferred);
+		if (fast && !drm_mode_equal(preferred, fast))
+			asb_fill_dtd(&e[72], fast);
+	} else if (fast) {
+		asb_fill_dtd(&e[54], fast);
 	}
+	drm_mode_destroy(&asb->drm, preferred);
+	drm_mode_destroy(&asb->drm, fast);
 
-	/* Descriptor #2 (72..89) — monitor name (0xFC) */
-	e[72] = e[73] = e[74] = 0; e[75] = 0xfc; e[76] = 0;
+	/* Monitor name */
+	name_desc[3] = 0xfc;
 	for (i = 0; i < (int)strlen(name) && i < 13; i++)
-		e[77 + i] = name[i];
-	for (; i < 13; i++) e[77 + i] = (i == strlen(name)) ? 0x0a : 0x20;
+		name_desc[5 + i] = name[i];
+	for (; i < 13; i++) name_desc[5 + i] = (i == strlen(name)) ? 0x0a : 0x20;
 
-	/* Descriptor #3 (90..107) — range limits (0xFD) */
-	e[90] = e[91] = e[92] = 0; e[93] = 0xfd; e[94] = 0;
-	e[95] = 24;        /* min vertical Hz */
-	e[96] = 75;        /* max vertical Hz */
-	e[97] = 30;        /* min horizontal kHz */
-	e[98] = 150;       /* max horizontal kHz */
-	e[99] = 220;       /* max pixel clock / 10 MHz → 2200 MHz cap */
-	e[100] = 0x0a;
-	for (i = 101; i <= 107; i++) e[i] = 0x20;
-
-	/* Descriptor #4 (108..125) — placeholder */
-	e[108] = e[109] = e[110] = 0; e[111] = 0x10; e[112] = 0;
-	for (i = 113; i <= 125; i++) e[i] = 0x00;
+	/* Display range limits */
+	range[3] = 0xfd;
+	range[4] = 0x08;   /* add 255 to max horizontal kHz */
+	range[5] = 24;
+	range[6] = ASB_MAX_REFRESH;
+	range[7] = 1;
+	range[8] = 255;    /* max horizontal kHz with offset: 510 */
+	range[9] = 255;    /* max pixel clock in 10 MHz units */
+	range[10] = 0x01;  /* range limits only */
+	range[11] = 0x0a;
+	memset(range + 12, 0x20, 6);
 
 	/* Extension block count + checksum */
 	e[126] = hdr;
@@ -181,6 +195,20 @@ static int asb_update_builtin_edid(struct asb_device *asb, bool hdr)
  * Connector helper callbacks
  * -------------------------------------------------------------------------- */
 
+static int asb_add_mode(struct asb_device *asb, unsigned int width, unsigned int height,
+                        unsigned int refresh, bool preferred)
+{
+	struct drm_display_mode *m = asb_cvt_mode(asb, width, height, refresh);
+
+	if (!m)
+		return 0;
+	m->type |= DRM_MODE_TYPE_DRIVER;
+	if (preferred)
+		m->type |= DRM_MODE_TYPE_PREFERRED;
+	drm_mode_probed_add(&asb->connector, m);
+	return 1;
+}
+
 static int asb_connector_get_modes(struct drm_connector *connector)
 {
 	struct asb_device *asb = to_asb(connector->dev);
@@ -191,10 +219,9 @@ static int asb_connector_get_modes(struct drm_connector *connector)
 		{ 3440, 1440 }, { 3840, 2160 }, { 5120, 1440 }, { 5120, 2880 },
 		{ 7680, 4320 },
 	};
-	struct drm_display_mode *m;
 	u32 flags, width, height;
 	unsigned int i, refresh;
-	int count = 0;
+	int count;
 
 	mutex_lock(&asb->display_lock);
 	flags = asb->display_flags;
@@ -206,32 +233,21 @@ static int asb_connector_get_modes(struct drm_connector *connector)
 	if (!asb->provisioned_edid)
 		asb_update_builtin_edid(asb, (flags & ASB_DRM_DISPLAY_HDR) != 0);
 
-	m = drm_cvt_mode(connector->dev, roundup(width, 8), height, refresh,
-	                 false, false, false);
-	if (m) {
-		m->hdisplay = width;
-		drm_mode_set_name(m);
-		m->type |= DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER;
-		drm_mode_probed_add(connector, m);
-		count++;
-	}
-
+	count = asb_add_mode(asb, width, height, refresh, true);
+	if ((flags & ASB_DRM_DISPLAY_SHARED) && refresh != ASB_MAX_REFRESH)
+		count += asb_add_mode(asb, width, height, ASB_MAX_REFRESH, false);
 	if (flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
 		return count;
+	if (refresh != 60)
+		count += asb_add_mode(asb, width, height, 60, false);
 	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
-		if ((sizes[i].width == width && sizes[i].height == height && refresh == 60) ||
+		if ((sizes[i].width == width && sizes[i].height == height) ||
 		    (!(flags & ASB_DRM_DISPLAY_SHARED) &&
 		     (sizes[i].width > 1920 || sizes[i].height > 1080)))
 			continue;
-		m = drm_cvt_mode(connector->dev, roundup(sizes[i].width, 8),
-		                 sizes[i].height, 60, false, false, false);
-		if (m) {
-			m->hdisplay = sizes[i].width;
-			drm_mode_set_name(m);
-			m->type |= DRM_MODE_TYPE_DRIVER;
-			drm_mode_probed_add(connector, m);
-			count++;
-		}
+		count += asb_add_mode(asb, sizes[i].width, sizes[i].height, 60, false);
+		if (flags & ASB_DRM_DISPLAY_SHARED)
+			count += asb_add_mode(asb, sizes[i].width, sizes[i].height, ASB_MAX_REFRESH, false);
 	}
 
 	return count;
@@ -250,6 +266,8 @@ static enum drm_mode_status asb_connector_mode_valid(struct drm_connector *conne
 	mutex_unlock(&asb->display_lock);
 	if (mode->hdisplay < 64 || mode->vdisplay < 64 ||
 	    mode->hdisplay > ASB_MAX_WIDTH || mode->vdisplay > ASB_MAX_HEIGHT)
+		return MODE_BAD;
+	if (drm_mode_vrefresh(mode) > ASB_MAX_REFRESH)
 		return MODE_BAD;
 	if (!(flags & ASB_DRM_DISPLAY_SHARED) &&
 	    (mode->hdisplay > 1920 || mode->vdisplay > 1080 ||
@@ -276,7 +294,7 @@ int asb_display_config_ioctl(struct drm_device *drm, void *data, struct drm_file
 		if (args->flags & ~(ASB_DRM_DISPLAY_SHARED | ASB_DRM_DISPLAY_MATCH_WINDOW |
 		                    ASB_DRM_DISPLAY_HDR) ||
 		    ((args->flags & ASB_DRM_DISPLAY_HDR) && !(args->flags & ASB_DRM_DISPLAY_SHARED)) ||
-		    args->refresh < 24 || args->refresh > 120 ||
+		    args->refresh < 24 || args->refresh > ASB_MAX_REFRESH ||
 		    (!(args->flags & ASB_DRM_DISPLAY_MATCH_WINDOW) && args->refresh != 60) ||
 		    args->width < 64 || args->height < 64 ||
 		    args->width > ASB_MAX_WIDTH || args->height > ASB_MAX_HEIGHT ||

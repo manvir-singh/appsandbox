@@ -87,12 +87,12 @@ typedef struct _VDD_WIRE_CURSOR_HEADER {
 #pragma pack(pop)
 
 /* ============================================================================
- *  Supported resolutions and refresh rates (single mode for this driver)
+ *  Guest-controlled display modes
  * ============================================================================ */
 struct ResolutionEntry {
     UINT width = 0;
     UINT height = 0;
-    UINT refresh = 60;
+    UINT refresh = DISPLAY_MAX_REFRESH;
 };
 
 static const ResolutionEntry g_SupportedResolutions[] = {
@@ -116,25 +116,16 @@ static const ResolutionEntry g_SupportedResolutions[] = {
 };
 
 static const UINT g_NumResolutions = ARRAYSIZE(g_SupportedResolutions);
-static const UINT VDD_MAX_MODES = g_NumResolutions + 1;
+static const UINT g_SupportedRefreshRates[] = { DISPLAY_MAX_REFRESH, 60 };
+/* Include a custom size and its negotiated preferred rate. */
+static const UINT VDD_MAX_MODES = (g_NumResolutions + 1) * ARRAYSIZE(g_SupportedRefreshRates) + 1;
 static const UINT VDD_EDID_BYTES = 128 * (2 + (VDD_MAX_MODES + 4) / 5);
-
-struct RefreshRateEntry {
-    UINT numerator;
-    UINT denominator;
-};
-
-static const RefreshRateEntry g_SupportedRefreshRates[] = {
-    { 60, 1 },
-};
-
-static const UINT g_NumRefreshRates = ARRAYSIZE(g_SupportedRefreshRates);
 
 /* ============================================================================
  *  EDID - 128-byte block
  *
  *  Manufacturer: "ASB" (AppSandBox)
- *  Descriptor:   1920x1080 @ 60 Hz, 8-bit
+ *  Preferred timing and color depth are filled by VddBuildEdid.
  *  Checksum byte 127 is a placeholder - patched at runtime.
  * ============================================================================ */
 static const BYTE VDD_EDID[] = {
@@ -173,24 +164,23 @@ static const BYTE VDD_EDID[] = {
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
     0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
 
-    /* Detailed Timing Descriptor #1: 1920x1080 @ 60Hz */
-    0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40,
-    0x58, 0x2C, 0x45, 0x00, 0x12, 0x2C, 0x21, 0x00,
-    0x00, 0x1E,
+    /* Detailed Timing Descriptor #1: preferred mode, filled at runtime */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 
-    /* Descriptor #2: Monitor name "AppSandboxVDD" */
-    0x00, 0x00, 0x00, 0xFC, 0x00,
-    'A', 'p', 'p', 'S', 'a', 'n', 'd', 'b', 'o', 'x', 'V', 'D', 'D',
-
-    /* Descriptor #3: Monitor range limits */
-    0x00, 0x00, 0x00, 0xFD, 0x00,
-    0x38, 0x4C, 0x1E, 0x51, 0x11, 0x00, 0x0A,
-    0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-
-    /* Descriptor #4: Dummy (zero) */
+    /* Descriptor #2: additional 1080p240 timing, filled when needed */
     0x00, 0x00, 0x00, 0x10, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00,
+
+    /* Descriptor #3: Monitor name "AppSandboxVDD" */
+    0x00, 0x00, 0x00, 0xFC, 0x00,
+    'A', 'p', 'p', 'S', 'a', 'n', 'd', 'b', 'o', 'x', 'V', 'D', 'D',
+
+    /* Range limits only: 24-240 Hz, 1-510 kHz, up to 2550 MHz. */
+    0x00, 0x00, 0x00, 0xFD, 0x08,
+    DISPLAY_MIN_REFRESH, DISPLAY_MAX_REFRESH, 1, 255, 255, 0x01, 0x0A,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
 
     /* Extension block count */
     0x00,

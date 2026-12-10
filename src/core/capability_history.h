@@ -23,6 +23,7 @@
     ENTRY("DISPLAY_GPU_CAP_IVSHMEM", "Windows guest on macOS", "v0.1.10", "3cd3ccc") \
     ENTRY("DISPLAY_GPU_CAP_FENCE", "Ubuntu guest on Windows", "v0.1.10", "140c811") \
     ENTRY("DISPLAY_GPU_CAP_REFRESH", "Windows and Ubuntu guests on Windows", "v0.1.10", "bf0af15") \
+    ENTRY("DISPLAY_GPU_CAP_REFRESH_240", "Windows and Ubuntu guests on Windows", "unreleased", "") \
     ENTRY("DISPLAY_GPU_CAP_SNAPSHOT", "Windows guest on Windows", "v0.1.12", "6e025c2") \
     \
     ENTRY("ASB_DRM_GPU_CAP_BUFFER_IMPORT", "Ubuntu guest", "v0.1.10", "140c811") \

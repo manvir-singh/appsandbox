@@ -34,6 +34,7 @@
 #define ASB_DEFAULT_WIDTH     1920
 #define ASB_DEFAULT_HEIGHT    1080
 #define ASB_DEFAULT_REFRESH   60
+#define ASB_MAX_REFRESH       240u
 
 #define ASB_MAX_WIDTH         7680
 #define ASB_MAX_HEIGHT        4320

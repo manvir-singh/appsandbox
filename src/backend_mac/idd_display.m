@@ -26,6 +26,7 @@
 #include "../../tools/transport/asb_clipboard_temp.h"
 #import <AudioToolbox/AudioToolbox.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalDisplayLink.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <IOSurface/IOSurface.h>
 #import <Carbon/Carbon.h>
@@ -297,9 +298,8 @@ static NSCursor *buildGuestCursor(AsbCursor *cur, double scale)
 
 /* ================================================================================
  * IddDisplayView -- frame-rendering + input NSView. The owning controller stashes the
- * reconstructed frame (render buffer) + cursor + geometry under its lock; this view's
- * render timer copies the working buffer into the render buffer when a new frame arrives
- * (so drawRect never races the ch2 reader) and applies the VDD HW cursor as its NSCursor.
+ * reconstructed frame, cursor and geometry under lock. The renderer uploads the
+ * latest frame when the display is ready, and the view applies the guest NSCursor.
  * Input (coalesced moves + discrete events) is written to the ch3 fd by the controller.
  * ================================================================================ */
 @class IddDisplayWindow;
@@ -319,11 +319,11 @@ static __weak IddDisplayWindow *g_mouseOwner;
 @interface IddDisplayView : NSView
 @property (nonatomic, weak) IddDisplayWindow *owner;
 @property (nonatomic, strong) NSTrackingArea *track;
-- (void)updateGuestCursor;   /* mirror the guest HW cursor onto this view's NSCursor (render timer) */
+- (void)updateGuestCursor;   /* mirror the guest HW cursor onto this view's NSCursor */
 - (void)recordAbsoluteMove:(NSPoint)point;
 @end
 
-@interface IddDisplayWindow () <NSWindowDelegate>
+@interface IddDisplayWindow () <NSWindowDelegate, CAMetalDisplayLinkDelegate>
 @property (nonatomic, copy)   NSString *name;
 @property (nonatomic) BOOL compressionToggleEnabled;  /* AppKit menu binding, updated on the main thread */
 @property (nonatomic, strong) AsbIvshmemTransport *transport;
@@ -351,8 +351,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
             items:(NSMutableDictionary *)items urls:(NSMutableArray *)urls files:(IddClipboardFiles *)files;
 - (BOOL)clipRecvFiles:(int)fd urls:(NSMutableArray *)urls files:(IddClipboardFiles *)files;
 /* View callbacks (main thread): render-buffer + cursor access and input dispatch. */
-- (void)renderTick;
-- (void)renderMetal;   /* the view calls this on resize so the frame redraws synchronously while dragging */
+- (void)viewerTick;
+- (void)renderMetal;   /* updates drawable size and redraws synchronously during live resize */
+- (void)renderMetalWithDrawable:(id<CAMetalDrawable>)drawable;
 - (uint32_t)frameWidth;
 - (uint32_t)frameHeight;
 - (NSCursor *)currentCursorForScale:(double)scale;
@@ -385,12 +386,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     AsbMacInput *_asbInput;
     AsbAgentOverlay *_agentOverlay;
     /* ch2 framebuffer, reconstructed from the VDD wire stream by the reader thread. The reader writes
-       _fb (+ bumps _fbSeq under _fbLock); the render timer copies it once into a GPU surface when _fbSeq
+       _fb (+ bumps _fbSeq under _fbLock); the renderer copies it once into a GPU surface when _fbSeq
        advances, so the GPU never races the reader. */
     uint8_t          *_fb;          /* working buffer (reader thread) */
     uint32_t          _fbW, _fbH, _fbStride;
-    volatile uint32_t _fbSeq;       /* bumped on each applied frame */
+    uint32_t          _fbSeq;       /* bumped on each applied frame under _fbLock */
     uint32_t          _renderSeq;   /* last _fbSeq uploaded to the GPU */
+    _Atomic uint32_t  _receivedFrames;
+    NSTimeInterval    _fpsSampleStart;
+    double            _guestFrameRate;
     pthread_mutex_t   _fbLock;
     BOOL              _matchWindow, _followDisplaySize, _adjustingDisplaySize, _fullscreenSizing;
     BOOL              _resizeSupported, _hasDisplayFrame, _displaySizing;
@@ -411,6 +415,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     id<MTLRenderPipelineState> _mtlPS;
     id<MTLSamplerState>        _mtlSamp;
     CAMetalLayer              *_metalLayer;   /* == the view's backing layer */
+    CAMetalDisplayLink        *_metalDisplayLink;
     dispatch_semaphore_t       _mtlSem;
     #define IDD_SURF_COUNT 3
     IOSurfaceRef               _surf[IDD_SURF_COUNT];
@@ -418,10 +423,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
     uint32_t                   _surfW, _surfH;
     int                        _frontIdx;     /* last surface written = what the GPU samples */
     BOOL                       _frontValid;
-    CGSize                     _drawableSize;
+    CGSize                     _presentedSize;
 
     /* Guest cursor stashed by the ch2 reader (AsbCursor blob + shape bytes), applied on the
-       main thread by the render timer (rebuilt on shape/visibility/scale change). */
+       main thread by the viewer timer (rebuilt on shape/visibility/scale change). */
     pthread_mutex_t   _curLock;
     uint8_t          *_curBlob;     /* sizeof(AsbCursor) + image bytes */
     volatile uint32_t _curBlobSeq;
@@ -434,7 +439,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
     /* Coalesced mouse-move state (main thread only). A retina trackpad fires far more move
        events than the guest can inject, so we keep only the latest position and emit at most
-       one move per render tick; discrete events flush the pending move first to keep ordering. */
+       one move per viewer tick; discrete events flush the pending move first to keep ordering. */
     int               _hasMove;
     double            _moveX, _moveY;
     uint32_t          _moveWidth, _moveHeight;
@@ -1157,12 +1162,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     _metalLayer.device          = _mtlDev;
     _metalLayer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
     _metalLayer.framebufferOnly = YES;
+    _metalLayer.displaySyncEnabled = YES;
     _metalLayer.contentsScale   = self.window.backingScaleFactor ?: 1.0;
 }
 
 /* (Re)allocate the IOSurface pool + matching textures when the guest geometry changes. Each MTLTexture is
    created OVER its IOSurface, so the GPU samples the surface bytes directly (zero-copy upload). */
 - (void)recreateSurfacesW:(uint32_t)w h:(uint32_t)h {
+    _frontValid = NO;
+    _surfW = _surfH = 0;
     for (int i = 0; i < IDD_SURF_COUNT; i++) {
         _surfTex[i] = nil;
         if (_surf[i]) { CFRelease(_surf[i]); _surf[i] = NULL; }
@@ -1173,14 +1181,36 @@ static __weak IddDisplayWindow *g_mouseOwner;
                              (id)kIOSurfacePixelFormat:     @((uint32_t)(('B'<<24)|('G'<<16)|('R'<<8)|'A')) };
     for (int i = 0; i < IDD_SURF_COUNT; i++) {
         _surf[i] = IOSurfaceCreate((CFDictionaryRef)props);
-        if (!_surf[i]) { _surfW = _surfH = 0; return; }
+        if (!_surf[i]) return;
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                      width:w height:h mipmapped:NO];
         td.usage       = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModeShared;   /* IOSurface is CPU+GPU shared memory (unified on Apple Silicon) */
         _surfTex[i] = [_mtlDev newTextureWithDescriptor:td iosurface:_surf[i] plane:0];
+        if (!_surfTex[i]) return;
     }
-    _surfW = w; _surfH = h; _frontValid = NO; _frontIdx = 0;
+    _surfW = w;
+    _surfH = h;
+}
+
+- (void)updateDisplayLinkRate {
+    if (!_metalDisplayLink) return;
+    NSScreen *screen = self.window.screen;
+    float maximum = (float)screen.maximumFramesPerSecond;
+    NSTimeInterval longestInterval = screen.maximumRefreshInterval;
+    CAFrameRateRange range = CAFrameRateRangeDefault;
+    if (maximum > 0) {
+        float minimum = maximum;
+        if (longestInterval > 0)
+            minimum = fminf(maximum, fmaxf(1, (float)round(1.0 / longestInterval)));
+        float preferred = maximum;
+        if (_guestFrameRate >= 0)
+            preferred = fminf(maximum, fmaxf(minimum, (float)_guestFrameRate));
+        range = CAFrameRateRangeMake(minimum, maximum, preferred);
+    }
+    CAFrameRateRange current = _metalDisplayLink.preferredFrameRateRange;
+    if (range.minimum != current.minimum || range.maximum != current.maximum || range.preferred != current.preferred)
+        _metalDisplayLink.preferredFrameRateRange = range;
 }
 
 - (void)showDisplay {
@@ -1202,7 +1232,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self.view];
 
-    /* Start the ch2 (frame) + ch3 (input) reader threads + the 60 Hz render timer. On a REOPEN (the
+    /* Start the presentation and reader loops. On a REOPEN (the
        window was closed -> teardown set _stop=1, joined the threads, _threadsStarted=NO), clear the
        stop flag first or the recreated threads would see _stop and exit immediately -> a live window
        with dead display+input. Reconnecting re-arms ch2/ch3 and the guest re-accepts. */
@@ -1211,13 +1241,22 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self installEventMonitor];
     if (!_threadsStarted) {
         _threadsStarted = YES;
+        atomic_store(&_receivedFrames, 0);
+        _fpsSampleStart = NSProcessInfo.processInfo.systemUptime;
+        _guestFrameRate = -1;  /* first sample is pending */
+        if (_metalLayer) {
+            _metalDisplayLink = [[CAMetalDisplayLink alloc] initWithMetalLayer:_metalLayer];
+            _metalDisplayLink.delegate = self;
+            _metalDisplayLink.paused = self.window.isMiniaturized;
+            [self updateDisplayLinkRate];
+            [self renderMetal];
+            [_metalDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        }
         self.timer = [NSTimer timerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer *t) {
             (void)t;
-            [self renderTick];
+            [self viewerTick];
         }];
-        /* Common modes so renderTick keeps firing DURING a live window resize (event-tracking run-loop
-           mode), not just the default mode — otherwise the frame freezes and CA stretches the last
-           drawable to the new bounds while you drag the edge, snapping back only when the drag ends. */
+        /* Keep input and cursor updates running in the live-resize event loop. */
         [[NSRunLoop currentRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
         pthread_create(&_displayThread, NULL, idd_display_thread, (__bridge void *)self);
         pthread_create(&_inputThread,   NULL, idd_input_thread,   (__bridge void *)self);
@@ -1230,51 +1269,75 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self updateKeyboardCapture];
 }
 
-/* Render-timer body (main thread): flush a coalesced move, mirror the guest HW cursor onto the
-   macOS cursor, and copy a freshly reconstructed frame into the render buffer + redraw. */
-- (void)renderTick {
+/* Sample guest arrivals for the display link while servicing input and the cursor. */
+- (void)viewerTick {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval elapsed = now - _fpsSampleStart;
+    if (elapsed >= 1.0) {
+        _guestFrameRate = atomic_exchange(&_receivedFrames, 0) / elapsed;
+        _fpsSampleStart = now;
+        [self updateDisplayLinkRate];
+    }
     asb_mac_input_dimensions(self.vmId,[self frameWidth],[self frameHeight]);
     if (_agentOverlay.blocksInput) { [self releaseMouseCapture];[self releaseKeyboardCapture]; }
     [self updateMouseCapture];
     [self flushMove];
     [self.view updateGuestCursor];
-    [self renderMetal];
+    if (!_metalDisplayLink || self.view.inLiveResize) [self renderMetal];
 }
 
 #pragma mark - GPU render (Metal, main thread)
 
-/* Upload a new frame into the next pool surface (ONE copy — the Map+memcpy floor), or just re-encode on
-   resize, then draw the letterboxed quad sampling the IOSurface in place. Mirrors d3d_render_frame. */
 - (void)renderMetal {
-    if (!_mtlPS || !_metalLayer) return;
-    /* While the user is live-resizing the window, present synchronously inside the CA transaction (see the
-       present branch below) so the new drawable and the layer's new bounds change atomically — no stale
-       stretched/skewed frame. Outside resize we keep the cheap async present (no main-thread GPU wait). */
+    if (_stop || !_metalLayer || self.window.isMiniaturized) return;
     BOOL liveResize = self.view.inLiveResize;
     if (_metalLayer.presentsWithTransaction != liveResize) _metalLayer.presentsWithTransaction = liveResize;
     CGFloat sc = _metalLayer.contentsScale ?: 1.0;
-    CGSize want = CGSizeMake(self.view.bounds.size.width * sc, self.view.bounds.size.height * sc);
+    CGSize want = CGSizeMake(floor(self.view.bounds.size.width * sc), floor(self.view.bounds.size.height * sc));
     if (want.width < 1 || want.height < 1) return;
-    BOOL resized = !CGSizeEqualToSize(_drawableSize, want);
-    if (resized) { _metalLayer.drawableSize = want; _drawableSize = want; }
+    if (!CGSizeEqualToSize(_metalLayer.drawableSize, want)) _metalLayer.drawableSize = want;
+    if (!_metalDisplayLink || liveResize) [self renderMetalWithDrawable:nil];
+}
 
-    BOOL newFrame = (_fbSeq != _renderSeq) && _fb && _fbW && _fbH;
-    if (!newFrame && !resized) return;             /* nothing changed -> no GPU work (idle = 0 draws) */
+- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
+    if (link == _metalDisplayLink && !link.paused && !_stop && !self.view.inLiveResize && update.drawable)
+        [self renderMetalWithDrawable:update.drawable];
+}
+
+/* Upload the newest frame once, or redraw the front surface when the drawable size changes. */
+- (void)renderMetalWithDrawable:(id<CAMetalDrawable>)drawable {
+    if (!_mtlPS) return;
+    BOOL fromDisplayLink = drawable != nil;
+    CGSize size = _metalLayer.drawableSize;
+    if (size.width < 1 || size.height < 1) return;
+    /* A drawable already acquired by the display link can predate a resize. */
+    if (drawable && (drawable.texture.width != (NSUInteger)size.width ||
+                     drawable.texture.height != (NSUInteger)size.height)) return;
+
+    pthread_mutex_lock(&_fbLock);
+    uint32_t width = _fbW, height = _fbH;
+    BOOL newFrame = (_fbSeq != _renderSeq || !_frontValid) && _fb && width && height;
+    pthread_mutex_unlock(&_fbLock);
+    if (!newFrame && (!_frontValid || CGSizeEqualToSize(_presentedSize, size))) return;
 
     int i;
     if (newFrame) {
-        if (_surfW != _fbW || _surfH != _fbH) [self recreateSurfacesW:_fbW h:_fbH];
-        if (!_surf[0] || !_surfW || !_surfH) return;
+        if (_surfW != width || _surfH != height) [self recreateSurfacesW:width h:height];
+        if (!_surfW || !_surfH) return;
         i = _frontValid ? (_frontIdx + 1) % IDD_SURF_COUNT : 0;
     } else {
-        if (!_frontValid) return;                  /* resize before any frame -> nothing to show yet */
         i = _frontIdx;
     }
 
     /* Acquire a slot BEFORE touching surface[i], so the semaphore (count == surface count) guarantees its
        previous GPU read has finished — we never rewrite a surface the GPU is still sampling. Every draw
        (new frame OR resize redraw) takes exactly one slot, so the rotation/slot pairing stays balanced. */
-    dispatch_semaphore_wait(_mtlSem, DISPATCH_TIME_FOREVER);
+    if (dispatch_semaphore_wait(_mtlSem, fromDisplayLink ? DISPATCH_TIME_NOW : DISPATCH_TIME_FOREVER))
+        return;
+    if (!drawable) drawable = [_metalLayer nextDrawable];
+    if (!drawable) { dispatch_semaphore_signal(_mtlSem); return; }
+
+    uint32_t sequence = _renderSeq;
     if (newFrame) {
         IOSurfaceLock(_surf[i], 0, NULL);
         uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(_surf[i]);
@@ -1288,18 +1351,13 @@ static __weak IddDisplayWindow *g_mouseOwner;
             return;
         }
         size_t copyStride = _fbStride < dstStride ? _fbStride : dstStride;
-        /* Clamp rows to the surface height: the display thread may have grown _fbH after the
-           surface was sized (above, from an unlocked read), so never write past the IOSurface. */
+        /* Clamp rows to the allocated IOSurface height. */
         for (uint32_t r = 0; r < _fbH && r < dstRows; r++)
             memcpy(dst + (size_t)r * dstStride, _fb + (size_t)r * _fbStride, copyStride);
-        _renderSeq = _fbSeq;
+        sequence = _fbSeq;
         pthread_mutex_unlock(&_fbLock);
         IOSurfaceUnlock(_surf[i], 0, NULL);
-        _frontIdx = i; _frontValid = YES;
     }
-
-    id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
-    if (!drawable) { dispatch_semaphore_signal(_mtlSem); return; }   /* transient -> skip this frame */
 
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture     = drawable.texture;
@@ -1308,8 +1366,9 @@ static __weak IddDisplayWindow *g_mouseOwner;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLCommandBuffer> cb = [_mtlQ commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) { dispatch_semaphore_signal(_mtlSem); return; }
 
-    double dw = _drawableSize.width, dh = _drawableSize.height;
+    double dw = drawable.texture.width, dh = drawable.texture.height;
     CGRect lb = idd_letterbox(dw, dh, _surfW, _surfH, NULL);   /* same fit math as input + Windows */
     [enc setViewport:(MTLViewport){ lb.origin.x, lb.origin.y, lb.size.width, lb.size.height, 0.0, 1.0 }];
     NSUInteger sx = (NSUInteger)floor(lb.origin.x), sy = (NSUInteger)floor(lb.origin.y);
@@ -1325,23 +1384,30 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [enc endEncoding];
     dispatch_semaphore_t sem = _mtlSem;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cmd) { (void)cmd; dispatch_semaphore_signal(sem); }];
-    if (liveResize) {
+    if (_metalLayer.presentsWithTransaction) {
         /* presentsWithTransaction path: commit, wait until the GPU has SCHEDULED the work (cheap — not
            full completion), then present the drawable so it lands in the SAME CA transaction as the
            window's bounds change. This is what keeps the frame from stretching mid-drag. */
         [cb commit];
         [cb waitUntilScheduled];
         [drawable present];
+    } else if (fromDisplayLink) {
+        [cb commit];
+        [drawable present];
     } else {
         [cb presentDrawable:drawable];
         [cb commit];
     }
+    _frontIdx = i;
+    _frontValid = YES;
+    _renderSeq = sequence;
+    _presentedSize = CGSizeMake(dw, dh);
 }
 
 - (uint32_t)frameWidth  { return _frontValid ? _surfW : 0; }
 - (uint32_t)frameHeight { return _frontValid ? _surfH : 0; }
 
-#pragma mark - Cursor access (main thread, render timer)
+#pragma mark - Cursor access (main thread, viewer timer)
 
 /* Apply the cursor stashed by the ch2 reader (built from the VDD wire cursor header). Rebuild
    when the shape/visibility changes or the window scale changes (retina-aware). Returns the
@@ -1485,6 +1551,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
         memset(&_lastSizeRequest, 0, sizeof(_lastSizeRequest));
         pthread_mutex_unlock(&_inputLock);
         BOOL loggedRle = NO;
+        uint64_t lastFrameSeq = UINT64_MAX;
         BOOL compressionEnabled = atomic_load(&_losslessCompression);
         struct timeval sendTimeout = {1, 0};
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
@@ -1544,7 +1611,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
                     if (!shape) break;
                     if (![self readDisplay:fd bytes:shape length:(int)ch.shape_data_size session:session idle:NO]) { free(shape); break; }
                 } else if (ch.shape_data_size != 0) break;
-                /* Build an AsbCursor blob (header + image) so the render timer reuses buildGuestCursor
+                /* Build an AsbCursor blob (header + image) so the viewer timer reuses buildGuestCursor
                    unchanged. shape_updated=0 => keep last image, update visibility only. */
                 pthread_mutex_lock(&_curLock);
                 _cursorKnown = YES;
@@ -1607,6 +1674,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
             /* Receive and decode off the render lock. Publish only a complete frame. */
             BOOL geometryChanged = _fbW != fh.width || _fbH != fh.height;
+            if (supportsCompression && fh.frame_seq == lastFrameSeq && !fh.dirty_rect_count &&
+                !geometryChanged && _fb && _fbStride == fh.stride) continue;
             uint8_t *replacement = NULL;
             if (geometryChanged || _fbStride != fh.stride || !_fb) {
                 replacement = calloc(fh.height, fh.stride);
@@ -1620,6 +1689,10 @@ static __weak IddDisplayWindow *g_mouseOwner;
             asb_frame_apply(_fb, _fbStride, pixels.data, fh.stride, fh.width, fh.height,
                             rects, fh.dirty_rect_count);
             _fbSeq++;
+            if (fh.frame_seq != lastFrameSeq) {
+                lastFrameSeq = fh.frame_seq;
+                atomic_fetch_add(&_receivedFrames, 1);
+            }
             pthread_mutex_unlock(&_fbLock);
             pthread_mutex_lock(&_curLock);
             _displayReady = YES;
@@ -2275,6 +2348,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
 - (void)windowWillStartLiveResize:(NSNotification *)notification {
     (void)notification;
+    _metalDisplayLink.paused = YES;
     pthread_mutex_lock(&_inputLock);
     _displaySizing = YES;
     memset(&_sizeRequest, 0, sizeof(_sizeRequest));
@@ -2288,11 +2362,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     pthread_mutex_lock(&_inputLock);
     _displaySizing = NO;
     pthread_mutex_unlock(&_inputLock);
+    [self renderMetal];
+    _metalLayer.presentsWithTransaction = NO;
+    _metalDisplayLink.paused = self.window.isMiniaturized;
     [self flushDisplaySize];
 }
 
 - (void)windowDidResize:(NSNotification *)notification {
     (void)notification;
+    [self renderMetal];
     [self scheduleDisplaySize];
 }
 
@@ -2301,8 +2379,15 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [self scheduleDisplaySize];
 }
 
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    (void)notification;
+    [self updateDisplayLinkRate];
+}
+
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
     (void)notification;
+    [self renderMetal];
+    _metalDisplayLink.paused = NO;
     [self setClipboardSyncEnabled:NSApp.isActive && self.window.isKeyWindow];
     [self flushDisplaySize];
 }
@@ -2385,6 +2470,7 @@ static __weak IddDisplayWindow *g_mouseOwner;
 
 - (void)windowWillMiniaturize:(NSNotification *)notification {
     (void)notification;
+    _metalDisplayLink.paused = YES;
     [self setClipboardSyncEnabled:NO];
     [self releaseMouseCapture];
 }
@@ -2416,6 +2502,8 @@ static __weak IddDisplayWindow *g_mouseOwner;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(flushDisplaySize) object:nil];
     [self.timer invalidate];
     self.timer = nil;
+    [_metalDisplayLink invalidate];
+    _metalDisplayLink = nil;
     pthread_mutex_lock(&_inqLock);
     pthread_cond_broadcast(&_inqCond);
     pthread_mutex_unlock(&_inqLock);
@@ -2640,6 +2728,7 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     [super viewDidChangeBackingProperties];
     CGFloat s = self.window.backingScaleFactor;
     if (s > 0) self.layer.contentsScale = s;
+    [self.owner renderMetal];
 }
 /* Redraw synchronously on every resize step (incl. live resize) so the frame tracks the window size
    instead of CA stretching the last drawable until the drag ends — matching how Windows repaints inside
@@ -2655,7 +2744,7 @@ static CGRect idd_letterbox(double viewW, double viewH, double frameW, double fr
     [super viewDidEndLiveResize];
     __weak IddDisplayWindow *owner = self.owner;
     dispatch_async(dispatch_get_main_queue(), ^{ [owner flushDisplaySize]; });
-    [self.owner renderMetal];   /* final crisp frame at the settled size */
+    [self.owner renderMetal];   /* update the drawable for the settled size */
 }
 
 - (void)updateTrackingAreas

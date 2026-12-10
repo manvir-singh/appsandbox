@@ -308,6 +308,7 @@ static void handle_conn(AsbConn *c)
     UINT mouse_version = 0;
     UINT gamepad_version = 0;
     AsbGuestGamepads gamepads = {0};
+    BOOL logged_rumble = FALSE;
     UINT total_packets = 0;
     UINT32 ready = INPUT_READY_MAGIC;
     UINT next_packet = 0, packet_count = 0;
@@ -322,21 +323,35 @@ static void handle_conn(AsbConn *c)
     input_log("Sent ready signal to host. Entering recv loop.");
 
     for (;;) {
-        /* Wake for deferred gamepad reports even if the host sends no further
-         * input. Preserve partial packets across those wakeups. */
-        if (gamepads.pending && next_packet == packet_count) {
-            if (!asb_guest_gamepads_retry(&gamepads) && !disable_gamepads(c, &gamepads, &gamepad_version))
+        if (next_packet == packet_count) {
+            if (gamepads.pending && !asb_guest_gamepads_retry(&gamepads) &&
+                !disable_gamepads(c, &gamepads, &gamepad_version))
                 break;
-            if (gamepads.pending) {
+            BOOL waiting_for_rumble = FALSE;
+            if (gamepad_version >= INPUT_GAMEPAD_RUMBLE_VERSION) {
+                InputPacket rumble[INPUT_GAMEPAD_SLOTS];
+                DWORD errors[INPUT_GAMEPAD_SLOTS];
+                unsigned count = asb_guest_gamepads_rumble(&gamepads, rumble, &waiting_for_rumble, errors);
+                for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) {
+                    if (errors[slot]) input_log("ViGEmBus rumble notification failed for slot %u (%lu).", slot, errors[slot]);
+                }
+                int bytes = (int)(count * sizeof(rumble[0]));
+                if (bytes && send_full(c, rumble, bytes) != bytes) break;
+                for (unsigned i = 0; !logged_rumble && i < count; ++i) {
+                    if (!rumble[i].param2) continue;
+                    input_log("Forwarded first ViGEmBus rumble request for slot %u.", rumble[i].param1);
+                    logged_rumble = TRUE;
+                }
+            }
+            /* Wake for deferred reports and rumble even without host input. */
+            if (gamepads.pending || waiting_for_rumble) {
                 int available = asb_poll(c, ASB_GAMEPAD_RETRY_MS);
                 if (available < 0) {
-                    input_log("Input connection closed while retrying gamepad reports after %u packets.", total_packets);
+                    input_log("Input connection closed while polling gamepads after %u packets.", total_packets);
                     break;
                 }
                 if (available == 0) continue;
             }
-        }
-        if (next_packet == packet_count) {
             if (partial_bytes && packet_count)
                 memmove(packets, packets + packet_count, partial_bytes);
             int n = asb_recv(c, (char *)packets + partial_bytes, (int)sizeof(packets) - partial_bytes);
@@ -405,13 +420,14 @@ static void handle_conn(AsbConn *c)
         } else if (pkt.type == INPUT_GAMEPAD_QUERY) {
             if (pkt.param2 || pkt.param3) continue;
             if (pkt.param1 >= INPUT_GAMEPAD_VERSION && asb_guest_gamepads_open(&gamepads)) {
-                gamepad_version = INPUT_GAMEPAD_VERSION;
+                gamepad_version = min(pkt.param1, INPUT_GAMEPAD_RUMBLE_VERSION);
             } else {
                 asb_guest_gamepads_close(&gamepads);
                 gamepad_version = 0;
             }
             InputPacket reply = { INPUT_MAGIC, INPUT_GAMEPAD_REPLY, gamepad_version, 0, 0 };
             if (send_full(c, &reply, (int)sizeof(reply)) != (int)sizeof(reply)) break;
+            input_log("Controller protocol negotiated at version %u.", gamepad_version);
         } else if (pkt.type >= INPUT_GAMEPAD_STATE && pkt.type <= INPUT_GAMEPAD_RESET) {
             if (gamepad_version && !asb_guest_gamepads_receive(&gamepads, &pkt) &&
                 !disable_gamepads(c, &gamepads, &gamepad_version)) break;

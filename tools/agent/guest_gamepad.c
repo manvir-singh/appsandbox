@@ -5,6 +5,7 @@
 
 #include "guest_gamepad.h"
 #include <setupapi.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <winioctl.h>
 
@@ -19,6 +20,8 @@ static const GUID vigem_interface = {
 #define VIGEM_DETACH     VIGEM_IOCTL(0x802)
 #define VIGEM_VERSION    VIGEM_IOCTL(0x803)
 #define VIGEM_WAIT_READY VIGEM_IOCTL(0x804)
+/* This request reads motor data back and requires both access bits. */
+#define VIGEM_XUSB_NOTIFY CTL_CODE(FILE_DEVICE_BUS_EXTENDER, 0xA01, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 #define VIGEM_XUSB_STATE VIGEM_IOCTL(0xA02)
 
 typedef struct {
@@ -33,6 +36,7 @@ typedef struct {
 
 C_ASSERT(sizeof(VigemAttach) == 16);
 C_ASSERT(sizeof(VigemReport) == 20);
+C_ASSERT(sizeof(AsbVigemNotification) == 12);
 
 static BOOL bus_request(AsbGuestGamepads *pads, DWORD code, void *data, DWORD size)
 {
@@ -99,16 +103,94 @@ static void cancel_ready(AsbGuestGamepads *pads, unsigned slot)
     ready->deadline = 0;
 }
 
+static void cancel_notification(AsbGuestGamepads *pads, unsigned slot)
+{
+    AsbGamepadNotification *notification = &pads->notifications[slot];
+    if (notification->queued) {
+        DWORD transferred;
+        CancelIoEx(pads->bus, &notification->io);
+        GetOverlappedResult(pads->bus, &notification->io, &transferred, TRUE);
+    }
+    if (notification->io.hEvent) CloseHandle(notification->io.hEvent);
+    ZeroMemory(notification, sizeof(*notification));
+}
+
 void asb_guest_gamepads_close(AsbGuestGamepads *pads)
 {
     for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) {
         cancel_ready(pads, slot);
+        cancel_notification(pads, slot);
         if (pads->ready[slot].io.hEvent) CloseHandle(pads->ready[slot].io.hEvent);
     }
     /* The driver removes all devices owned by this bus handle when it closes. */
     if (pads->bus) CloseHandle(pads->bus);
     if (pads->event) CloseHandle(pads->event);
     ZeroMemory(pads, sizeof(*pads));
+}
+
+static DWORD queue_notification(AsbGuestGamepads *pads, unsigned slot)
+{
+    AsbGamepadNotification *notification = &pads->notifications[slot];
+    HANDLE event = notification->io.hEvent;
+    if (!event) event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!event) return GetLastError();
+
+    ZeroMemory(&notification->io, sizeof(notification->io));
+    notification->io.hEvent = event;
+    notification->request = (AsbVigemNotification){ sizeof(notification->request), pads->serials[slot] };
+    if (!DeviceIoControl(pads->bus, VIGEM_XUSB_NOTIFY,
+                         &notification->request, sizeof(notification->request),
+                         &notification->request, sizeof(notification->request), NULL, &notification->io)) {
+        DWORD error = GetLastError();
+        if (error != ERROR_IO_PENDING) return error;
+    }
+    notification->queued = TRUE;
+    return ERROR_SUCCESS;
+}
+
+unsigned asb_guest_gamepads_rumble(AsbGuestGamepads *pads, InputPacket *packets,
+                                  BOOL *waiting, DWORD errors[INPUT_GAMEPAD_SLOTS])
+{
+    unsigned count = 0;
+    *waiting = FALSE;
+    ZeroMemory(errors, INPUT_GAMEPAD_SLOTS * sizeof(*errors));
+    for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) {
+        AsbGamepadNotification *notification = &pads->notifications[slot];
+        if (!pads->serials[slot] || pads->ready[slot].deadline || notification->failed) continue;
+        if (!notification->queued) {
+            errors[slot] = queue_notification(pads, slot);
+            if (errors[slot]) {
+                notification->failed = TRUE;
+                continue;
+            }
+        }
+
+        DWORD transferred;
+        DWORD error = GetOverlappedResult(pads->bus, &notification->io, &transferred, FALSE)
+                    ? ERROR_SUCCESS : GetLastError();
+        if (error == ERROR_IO_INCOMPLETE) {
+            *waiting = TRUE;
+            continue;
+        }
+        notification->queued = FALSE;
+
+        uint16_t left = 0, right = 0;
+        if (!error && transferred < offsetof(AsbVigemNotification, led)) error = ERROR_INVALID_DATA;
+        if (!error) {
+            left = (uint16_t)(notification->request.large_motor * 257u);
+            right = (uint16_t)(notification->request.small_motor * 257u);
+            error = queue_notification(pads, slot);
+        }
+        if (error) {
+            errors[slot] = error;
+            notification->failed = TRUE;
+            left = right = 0;
+        } else {
+            *waiting = TRUE;
+        }
+        packets[count++] = asb_gamepad_rumble_packet(slot, left, right);
+    }
+    return count;
 }
 
 static BOOL begin_ready(AsbGuestGamepads *pads, unsigned slot, ULONG serial)
@@ -200,6 +282,7 @@ BOOL asb_guest_gamepads_receive(AsbGuestGamepads *pads, const InputPacket *packe
         if (slot >= INPUT_GAMEPAD_SLOTS || packet->param2 || packet->param3 || !pads->serials[slot])
             return TRUE;
         cancel_ready(pads, slot);
+        cancel_notification(pads, slot);
         ULONG detach[] = { sizeof(detach), pads->serials[slot] };
         if (!bus_request(pads, VIGEM_DETACH, detach, sizeof(detach))) return FALSE;
         pads->serials[slot] = 0;

@@ -338,9 +338,24 @@ static const struct uinput_abs_setup gamepad_axes[] = {
     { .code = ABS_HAT0Y, .absinfo = { .minimum = -1, .maximum = 1 } }
 };
 
-static int uinput_open_gamepad(void)
+#define GAMEPAD_EFFECTS 16
+
+typedef struct {
+    struct ff_rumble_effect motors;
+    struct ff_replay replay;
+    uint64_t started_at;
+    uint32_t repeats;
+} GamepadEffect;
+
+typedef struct {
+    int fd, feedback;
+    uint32_t last_rumble;
+    GamepadEffect effects[GAMEPAD_EFFECTS];
+} Gamepad;
+
+static int uinput_open_gamepad(int feedback)
 {
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = open("/dev/uinput", (feedback ? O_RDWR : O_WRONLY) | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
 
     struct uinput_setup setup = { .id = { BUS_VIRTUAL, 0xA53B, 3, 1 },
@@ -354,6 +369,11 @@ static int uinput_open_gamepad(void)
     for (unsigned axis = 0; axis < sizeof(gamepad_axes) / sizeof(gamepad_axes[0]); ++axis) {
         if (ioctl(fd, UI_ABS_SETUP, &gamepad_axes[axis]) < 0) goto failed;
     }
+    if (feedback) {
+        setup.ff_effects_max = GAMEPAD_EFFECTS;
+        if (ioctl(fd, UI_SET_EVBIT, EV_FF) < 0 || ioctl(fd, UI_SET_FFBIT, FF_RUMBLE) < 0)
+            goto failed;
+    }
     if (ioctl(fd, UI_DEV_SETUP, &setup) == 0 && ioctl(fd, UI_DEV_CREATE) == 0)
         return fd;
 
@@ -362,12 +382,20 @@ failed:
     return -1;
 }
 
+static void close_gamepad(Gamepad *pad)
+{
+    uinput_close(pad->fd);
+    pad->fd = -1;
+    pad->feedback = 0;
+    memset(pad->effects, 0, sizeof(pad->effects));
+}
+
 static int32_t gamepad_invert_y(int16_t y)
 {
     return y == INT16_MIN ? INT16_MAX : -(int32_t)y;
 }
 
-static void do_gamepad(int *fd, const AsbGamepadState *state)
+static void do_gamepad(Gamepad *pad, const AsbGamepadState *state)
 {
     const int32_t axes[] = {
         state->left_x, gamepad_invert_y(state->left_y),
@@ -394,12 +422,89 @@ static void do_gamepad(int *fd, const AsbGamepadState *state)
     size_t bytes = count * sizeof(events[0]);
     ssize_t written;
     do {
-        written = write(*fd, events, bytes);
+        written = write(pad->fd, events, bytes);
     } while (written < 0 && errno == EINTR);
-    if (written != (ssize_t)bytes) {
-        uinput_close(*fd);
-        *fd = -1;
+    if (written != (ssize_t)bytes) close_gamepad(pad);
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void read_gamepad_feedback(Gamepad *pad, uint64_t now)
+{
+    struct input_event events[16];
+    ssize_t bytes = read(pad->fd, events, sizeof(events));
+    if (bytes < 0 && (errno == EINTR || errno == EAGAIN)) return;
+    if (bytes <= 0) {
+        close_gamepad(pad);
+        return;
     }
+
+    for (size_t i = 0; i < (size_t)bytes / sizeof(events[0]); ++i) {
+        const struct input_event *event = &events[i];
+        if (event->type == EV_UINPUT && event->code == UI_FF_UPLOAD) {
+            struct uinput_ff_upload upload = { .request_id = event->value };
+            if (ioctl(pad->fd, UI_BEGIN_FF_UPLOAD, &upload) < 0) continue;
+            int id = upload.effect.id;
+            upload.retval = -EINVAL;
+            if (id >= 0 && id < GAMEPAD_EFFECTS && upload.effect.type == FF_RUMBLE) {
+                GamepadEffect *effect = &pad->effects[id];
+                effect->motors = upload.effect.u.rumble;
+                effect->replay = upload.effect.replay;
+                upload.retval = 0;
+            }
+            ioctl(pad->fd, UI_END_FF_UPLOAD, &upload);
+        } else if (event->type == EV_UINPUT && event->code == UI_FF_ERASE) {
+            struct uinput_ff_erase erase = { .request_id = event->value };
+            if (ioctl(pad->fd, UI_BEGIN_FF_ERASE, &erase) < 0) continue;
+            erase.retval = -EINVAL;
+            if (erase.effect_id < GAMEPAD_EFFECTS) {
+                pad->effects[erase.effect_id] = (GamepadEffect){0};
+                erase.retval = 0;
+            }
+            ioctl(pad->fd, UI_END_FF_ERASE, &erase);
+        } else if (event->type == EV_FF && event->code < GAMEPAD_EFFECTS) {
+            GamepadEffect *effect = &pad->effects[event->code];
+            effect->started_at = now;
+            effect->repeats = event->value > 0 ? (uint32_t)event->value : 0;
+        }
+    }
+}
+
+static InputPacket gamepad_rumble(Gamepad *pad, unsigned slot, uint64_t now, uint64_t *deadline)
+{
+    /* uinput leaves effect playback to the device implementation. Wake on
+       delays and expirations even when the guest sends no more EV_FF events. */
+    uint16_t strong = 0, weak = 0;
+    for (unsigned i = 0; i < GAMEPAD_EFFECTS; ++i) {
+        GamepadEffect *effect = &pad->effects[i];
+        if (!effect->repeats) continue;
+
+        uint64_t elapsed = now - effect->started_at;
+        uint32_t delay = effect->replay.delay;
+        uint64_t next = UINT64_MAX;
+        if (effect->replay.length) {
+            uint32_t period = delay + effect->replay.length;
+            if (elapsed / period >= effect->repeats) {
+                effect->repeats = 0;
+                continue;
+            }
+            elapsed %= period;
+            next = now + period - elapsed;
+        }
+        if (elapsed < delay) {
+            next = now + delay - elapsed;
+        } else {
+            if (effect->motors.strong_magnitude > strong) strong = effect->motors.strong_magnitude;
+            if (effect->motors.weak_magnitude > weak) weak = effect->motors.weak_magnitude;
+        }
+        if (next < *deadline) *deadline = next;
+    }
+    return asb_gamepad_rumble_packet(slot, strong, weak);
 }
 
 /* ---- Event translation ---- */
@@ -543,6 +648,50 @@ static int send_exact(int fd, const void *buf, size_t len)
     return len ? -1 : 0;
 }
 
+static int recv_input_with_feedback(int client_fd, Gamepad *gamepads, InputPacket *packet)
+{
+    size_t received = 0;
+    while (!g_stop) {
+        struct pollfd fds[1 + INPUT_GAMEPAD_SLOTS] = {{ .fd = client_fd, .events = POLLIN }};
+        uint64_t now = monotonic_ms(), deadline = UINT64_MAX;
+        for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) {
+            Gamepad *pad = &gamepads[slot];
+            fds[slot + 1] = (struct pollfd){ .fd = pad->feedback ? pad->fd : -1, .events = POLLIN };
+            InputPacket rumble = gamepad_rumble(pad, slot, now, &deadline);
+            if (rumble.param2 != pad->last_rumble) {
+                if (send_exact(client_fd, &rumble, sizeof(rumble)) < 0) return -1;
+                pad->last_rumble = rumble.param2;
+            }
+        }
+
+        int timeout = -1;
+        if (deadline != UINT64_MAX) {
+            now = monotonic_ms();
+            timeout = deadline > now ? (int)(deadline - now) : 0;
+        }
+        int ready = poll(fds, 1 + INPUT_GAMEPAD_SLOTS, timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) return -1;
+        if (!ready) continue;
+
+        now = monotonic_ms();
+        for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) {
+            short events = fds[slot + 1].revents;
+            if (events & (POLLERR | POLLHUP | POLLNVAL)) close_gamepad(&gamepads[slot]);
+            else if (events & POLLIN) read_gamepad_feedback(&gamepads[slot], now);
+        }
+        if (fds[0].revents) {
+            /* A partial input packet must not block feedback or its timers. */
+            ssize_t bytes = recv(client_fd, (char *)packet + received, sizeof(*packet) - received, MSG_DONTWAIT);
+            if (bytes < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (bytes <= 0) return -1;
+            received += (size_t)bytes;
+            if (received == sizeof(*packet)) return 0;
+        }
+    }
+    return -1;
+}
+
 static int get_pointer_position(uint32_t *x, uint32_t *y)
 {
     uid_t uid;
@@ -606,25 +755,32 @@ static void serve(int client_fd, int ui_fd)
     uint32_t keyboard_version = 1;
     uint32_t mouse_version = 0;
     uint32_t gamepad_version = 0;
-    int gamepads[INPUT_GAMEPAD_SLOTS];
-    for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) gamepads[slot] = -1;
+    Gamepad gamepads[INPUT_GAMEPAD_SLOTS] = {0};
+    for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) gamepads[slot].fd = -1;
     int relative_fd = -1;
     int after_relative = 0;
     uint8_t held[KEY_CNT] = {0};
     while (!g_stop) {
         InputPacket pkt;
-        if (recv_exact(client_fd, &pkt, sizeof(pkt)) < 0) break;
+        int result = gamepad_version >= INPUT_GAMEPAD_RUMBLE_VERSION
+            ? recv_input_with_feedback(client_fd, gamepads, &pkt)
+            : recv_exact(client_fd, &pkt, sizeof(pkt));
+        if (result < 0) break;
         if (pkt.magic != INPUT_MAGIC) {
             in_log("bad magic 0x%08x — desync, closing", pkt.magic);
             break;
         }
         if (pkt.type >= INPUT_GAMEPAD_STATE && pkt.type < INPUT_GAMEPAD_STATE + INPUT_GAMEPAD_SLOTS) {
             if (!gamepad_version) continue;
-            int *fd = &gamepads[pkt.type - INPUT_GAMEPAD_STATE];
-            if (*fd < 0) *fd = uinput_open_gamepad();
-            if (*fd >= 0) {
+            Gamepad *pad = &gamepads[pkt.type - INPUT_GAMEPAD_STATE];
+            if (pad->fd < 0 && gamepad_version >= INPUT_GAMEPAD_RUMBLE_VERSION) {
+                pad->fd = uinput_open_gamepad(1);
+                pad->feedback = pad->fd >= 0;
+            }
+            if (pad->fd < 0) pad->fd = uinput_open_gamepad(0);
+            if (pad->fd >= 0) {
                 AsbGamepadState state = asb_gamepad_state(&pkt);
-                do_gamepad(fd, &state);
+                do_gamepad(pad, &state);
             }
             continue;
         }
@@ -692,23 +848,26 @@ static void serve(int client_fd, int ui_fd)
             break;
         case INPUT_GAMEPAD_QUERY: {
             if (pkt.param2 || pkt.param3) break;
-            uint32_t version = pkt.param1 >= INPUT_GAMEPAD_VERSION ? INPUT_GAMEPAD_VERSION : 0;
+            uint32_t version = pkt.param1 >= INPUT_GAMEPAD_RUMBLE_VERSION ? INPUT_GAMEPAD_RUMBLE_VERSION :
+                               pkt.param1 >= INPUT_GAMEPAD_VERSION ? INPUT_GAMEPAD_VERSION : 0;
             InputPacket reply = { INPUT_MAGIC, INPUT_GAMEPAD_REPLY, version, 0, 0 };
+            if (version != gamepad_version) {
+                for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) close_gamepad(&gamepads[slot]);
+            }
             if (send_exact(client_fd, &reply, sizeof(reply)) < 0) goto disconnected;
             gamepad_version = version;
             break;
         }
         case INPUT_GAMEPAD_DISCONNECT:
             if (gamepad_version && pkt.param1 < INPUT_GAMEPAD_SLOTS && !pkt.param2 && !pkt.param3) {
-                uinput_close(gamepads[pkt.param1]);
-                gamepads[pkt.param1] = -1;
+                close_gamepad(&gamepads[pkt.param1]);
             }
             break;
         case INPUT_GAMEPAD_RESET:
             if (gamepad_version && !pkt.param1 && !pkt.param2 && !pkt.param3) {
                 static const AsbGamepadState neutral;
                 for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot)
-                    if (gamepads[slot] >= 0) do_gamepad(&gamepads[slot], &neutral);
+                    if (gamepads[slot].fd >= 0) do_gamepad(&gamepads[slot], &neutral);
             }
             break;
         default: break;
@@ -717,7 +876,7 @@ static void serve(int client_fd, int ui_fd)
 disconnected:
     release_physical_keys(ui_fd, held);
     uinput_close(relative_fd);
-    for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) uinput_close(gamepads[slot]);
+    for (unsigned slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) close_gamepad(&gamepads[slot]);
 }
 
 int main(void)

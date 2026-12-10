@@ -16,6 +16,9 @@ struct AsbInputSession {
     SOCKET connection,negotiating;
     HANDLE thread,stop;
     UINT32 keyboard,mouse,gamepad,barrier_done;
+    UINT32 rumble[INPUT_GAMEPAD_SLOTS];
+    HWND rumble_viewer;
+    AsbGamepadRumble set_rumble;
     InputPacket replies[64];
     unsigned head,tail;
     unsigned viewers,claiming,retired;
@@ -24,6 +27,14 @@ struct AsbInputSession {
 static SRWLOCK registry_lock=SRWLOCK_INIT;
 static AsbInputSession *sessions[ASB_MAX_VMS];
 
+static void clear_rumble(AsbInputSession *s)
+{
+    if (s->set_rumble) s->set_rumble(s->rumble_viewer,NULL);
+    s->set_rumble=NULL;
+    s->rumble_viewer=NULL;
+    memset(s->rumble,0,sizeof(s->rumble));
+}
+
 static void retire(AsbInputSession *s)
 {
     AcquireSRWLockExclusive(&s->lock);
@@ -31,6 +42,7 @@ static void retire(AsbInputSession *s)
     SetEvent(s->stop);
     if (s->connection!=INVALID_SOCKET) shutdown(s->connection,SD_BOTH);
     if (s->negotiating!=INVALID_SOCKET) shutdown(s->negotiating,SD_BOTH);
+    clear_rumble(s);
     asb_input_router_disconnect(&s->router);
     s->router.working=s->router.paused=0;
     WakeAllConditionVariable(&s->changed);
@@ -59,6 +71,11 @@ static BOOL gamepad_reply(const InputPacket *packet)
     return packet->type==INPUT_GAMEPAD_REPLY && !packet->param2 && !packet->param3;
 }
 
+static UINT32 gamepad_version(UINT32 version)
+{
+    return version>=INPUT_GAMEPAD_VERSION && version<=INPUT_GAMEPAD_RUMBLE_VERSION ? version : 0;
+}
+
 static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32 *mouse,
                       UINT32 *gamepad,InputPacket *reply,int *got)
 {
@@ -71,7 +88,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
     UINT32 request=(UINT32)InterlockedIncrement(&request_id);
     InputPacket queries[]={{INPUT_MAGIC,INPUT_KEYBOARD_QUERY,INPUT_KEYBOARD_VERSION,request,0},
         {INPUT_MAGIC,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,request,0},
-        {INPUT_MAGIC,INPUT_GAMEPAD_QUERY,INPUT_GAMEPAD_VERSION,0,0}};
+        {INPUT_MAGIC,INPUT_GAMEPAD_QUERY,INPUT_GAMEPAD_RUMBLE_VERSION,0,0}};
     if (send(fd,(const char *)queries,sizeof(queries),0)!=sizeof(queries)) return FALSE;
     BOOL keyboard_reply=FALSE,mouse_reply=FALSE;
     ULONGLONG deadline=GetTickCount64()+500;
@@ -89,7 +106,7 @@ static BOOL negotiate(AsbInputSession *session,SOCKET fd,UINT32 *keyboard,UINT32
         *got+=n;
         if (*got!=(int)sizeof(*reply)) continue;
         if (reply->magic==INPUT_MAGIC && gamepad_reply(reply)) {
-            if (reply->param1==INPUT_GAMEPAD_VERSION) *gamepad=INPUT_GAMEPAD_VERSION;
+            *gamepad=gamepad_version(reply->param1);
         } else if (reply->magic==INPUT_MAGIC && reply->param2==request && !reply->param3) {
             if (reply->type==INPUT_KEYBOARD_REPLY) {
                 keyboard_reply=TRUE;
@@ -141,7 +158,17 @@ static DWORD WINAPI worker(void *context)
             AcquireSRWLockExclusive(&s->lock);
             asb_input_router_reply(&s->router,&packet);
             if (gamepad_reply(&packet)) {
-                s->gamepad=packet.param1==INPUT_GAMEPAD_VERSION ? INPUT_GAMEPAD_VERSION : 0;
+                s->gamepad=gamepad_version(packet.param1);
+                if (s->gamepad<INPUT_GAMEPAD_RUMBLE_VERSION) clear_rumble(s);
+            } else if (packet.type==INPUT_GAMEPAD_RUMBLE) {
+                unsigned slot=packet.param1;
+                if (s->set_rumble && slot<INPUT_GAMEPAD_SLOTS && !packet.param3 &&
+                    (s->router.gamepads&(1u<<slot)) && s->rumble[slot]!=packet.param2) {
+                    s->rumble[slot]=packet.param2;
+                    s->set_rumble(s->rumble_viewer,s->rumble);
+                }
+                ReleaseSRWLockExclusive(&s->lock);
+                continue;
             } else if (packet.type==INPUT_MOUSE_REPLY && (packet.param2&0x80000000u)) {
                 s->barrier_done=packet.param2;
             } else if (s->tail-s->head<ARRAYSIZE(s->replies)) {
@@ -152,6 +179,7 @@ static DWORD WINAPI worker(void *context)
         }
         AcquireSRWLockExclusive(&s->lock);
         s->connection=INVALID_SOCKET;s->keyboard=1;s->mouse=0;s->gamepad=0;
+        clear_rumble(s);
         asb_input_router_disconnect(&s->router);
         WakeAllConditionVariable(&s->changed);
         ReleaseSRWLockExclusive(&s->lock);
@@ -231,16 +259,30 @@ ASB_API void asb_input_viewer(AsbInputSession *s,BOOL attached)
     else if (s->viewers && !--s->viewers) {
         static const AsbGamepadState detached[INPUT_GAMEPAD_SLOTS];
         asb_input_router_gamepads(&s->router,detached,0);
+        clear_rumble(s);
     }
     ReleaseSRWLockExclusive(&s->lock);
 }
 
-ASB_API void asb_input_gamepads(AsbInputSession *s,const AsbGamepadState *states,UINT32 connected)
+ASB_API void asb_input_gamepads(AsbInputSession *s,const AsbGamepadState *states,UINT32 connected,
+                               HWND viewer,AsbGamepadRumble rumble)
 {
     if (!s) return;
     AcquireSRWLockExclusive(&s->lock);
-    if (!s->retired && s->gamepad==INPUT_GAMEPAD_VERSION)
+    if (!s->retired && s->gamepad>=INPUT_GAMEPAD_VERSION)
         asb_input_router_gamepads(&s->router,states,connected);
+    if (rumble && !s->retired && s->gamepad>=INPUT_GAMEPAD_RUMBLE_VERSION &&
+        (asb_input_router_flags(&s->router)&ASB_STATUS_USER_HAS_CONTROL)) {
+        if (s->rumble_viewer!=viewer) clear_rumble(s);
+        s->rumble_viewer=viewer;
+        s->set_rumble=rumble;
+        for (unsigned slot=0;slot<INPUT_GAMEPAD_SLOTS;++slot) {
+            if (!(s->router.gamepads&(1u<<slot))) s->rumble[slot]=0;
+        }
+        rumble(viewer,s->rumble);
+    } else if (s->rumble_viewer==viewer) {
+        clear_rumble(s);
+    }
     ReleaseSRWLockExclusive(&s->lock);
 }
 
@@ -265,6 +307,7 @@ ASB_API DWORD asb_input_claim(AsbInputSession *s,const AsbInputStatus *labels)
             s->labels=*labels;
         }
         error=asb_input_router_request(&s->router,work);
+        if (s->router.transition || error==ERROR_WRITE_FAULT) clear_rumble(s);
     }
     while (!error && !s->retired && s->router.transition && GetTickCount64()<deadline)
         SleepConditionVariableSRW(&s->changed,&s->lock,100,0);
@@ -286,6 +329,7 @@ ASB_API DWORD asb_input_control(AsbInputSession *s,UINT32 command,UINT32 work)
     if (!s) return ERROR_INVALID_HANDLE;
     AcquireSRWLockExclusive(&s->lock);
     DWORD error=s->retired?ERROR_NOT_READY:asb_input_router_control(&s->router,command,work);
+    if (s->router.transition || error==ERROR_WRITE_FAULT) clear_rumble(s);
     if (error==ERROR_WRITE_FAULT && s->connection==INVALID_SOCKET && command!=ASB_INPUT_USER_GRANT) error=0;
     WakeAllConditionVariable(&s->changed);
     ReleaseSRWLockExclusive(&s->lock);

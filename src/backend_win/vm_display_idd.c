@@ -624,6 +624,54 @@ static BOOL g_gamepad_poll_pending;
 static ULONGLONG g_gamepad_sample_at;
 static UINT32 g_gamepad_connected;
 static AsbGamepadState g_gamepad_states[INPUT_GAMEPAD_SLOTS];
+static HWND g_gamepad_rumble_owner;
+static BOOL g_gamepad_rumble_pending;
+static UINT32 g_gamepad_rumble[INPUT_GAMEPAD_SLOTS];
+static UINT32 g_gamepad_rumble_applied[INPUT_GAMEPAD_SLOTS];
+
+static VOID CALLBACK idd_apply_gamepad_rumble(PTP_CALLBACK_INSTANCE instance, PVOID context)
+{
+    (void)instance;
+    (void)context;
+    for (;;) {
+        UINT32 requested[INPUT_GAMEPAD_SLOTS], applied[INPUT_GAMEPAD_SLOTS];
+        AcquireSRWLockShared(&g_gamepad_lock);
+        memcpy(requested, g_gamepad_rumble, sizeof(requested));
+        memcpy(applied, g_gamepad_rumble_applied, sizeof(applied));
+        ReleaseSRWLockShared(&g_gamepad_lock);
+
+        for (DWORD slot = 0; slot < INPUT_GAMEPAD_SLOTS; ++slot) {
+            if (requested[slot] == applied[slot]) continue;
+            XINPUT_VIBRATION vibration = {(WORD)requested[slot], (WORD)(requested[slot] >> 16)};
+            DWORD result = XInputSetState(slot, &vibration);
+            if (result == ERROR_SUCCESS) applied[slot] = requested[slot];
+            else if (result == ERROR_DEVICE_NOT_CONNECTED) applied[slot] = 0;
+        }
+
+        AcquireSRWLockExclusive(&g_gamepad_lock);
+        memcpy(g_gamepad_rumble_applied, applied, sizeof(applied));
+        BOOL changed = memcmp(requested, g_gamepad_rumble, sizeof(requested)) != 0;
+        if (!changed) g_gamepad_rumble_pending = FALSE;
+        ReleaseSRWLockExclusive(&g_gamepad_lock);
+        if (!changed) return;
+    }
+}
+
+static void idd_set_gamepad_rumble(HWND hwnd, const UINT32 *rumble)
+{
+    AcquireSRWLockExclusive(&g_gamepad_lock);
+    if (rumble && GetForegroundWindow() == hwnd) {
+        g_gamepad_rumble_owner = hwnd;
+        memcpy(g_gamepad_rumble, rumble, sizeof(g_gamepad_rumble));
+    } else if (g_gamepad_rumble_owner == hwnd) {
+        g_gamepad_rumble_owner = NULL;
+        ZeroMemory(g_gamepad_rumble, sizeof(g_gamepad_rumble));
+    }
+    if (!g_gamepad_rumble_pending &&
+        memcmp(g_gamepad_rumble, g_gamepad_rumble_applied, sizeof(g_gamepad_rumble)))
+        g_gamepad_rumble_pending = TrySubmitThreadpoolCallback(idd_apply_gamepad_rumble, NULL, NULL);
+    ReleaseSRWLockExclusive(&g_gamepad_lock);
+}
 
 static VOID CALLBACK idd_sample_gamepads(PTP_CALLBACK_INSTANCE instance, PVOID context)
 {
@@ -699,7 +747,10 @@ static BOOL idd_gamepad_snapshot(AsbGamepadState *states, UINT32 *connected)
 
 static void idd_poll_gamepads(VmDisplayIdd *d)
 {
-    if (!d->gamepad_supported) return;
+    if (!d->gamepad_supported) {
+        idd_set_gamepad_rumble(d->hwnd, NULL);
+        return;
+    }
 
     AsbGamepadState states[INPUT_GAMEPAD_SLOTS] = {0};
     UINT32 connected = 0;
@@ -711,8 +762,9 @@ static void idd_poll_gamepads(VmDisplayIdd *d)
     if (d->gamepads_disabled || (active && idd_gamepad_snapshot(states, &connected)))
         forward = states;
 
+    active = active && !d->gamepads_disabled;
     AcquireSRWLockShared(&d->input_lock);
-    asb_input_gamepads(d->input, forward, connected);
+    asb_input_gamepads(d->input, forward, connected, d->hwnd, active ? idd_set_gamepad_rumble : NULL);
     ReleaseSRWLockShared(&d->input_lock);
 }
 
@@ -1336,7 +1388,7 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
         d->input_socket=status.connection;
         d->keyboard_version=status.keyboard_version?status.keyboard_version:1;
         d->mouse_version=status.mouse_version;
-        d->gamepad_supported=status.gamepad_version==INPUT_GAMEPAD_VERSION;
+        d->gamepad_supported=status.gamepad_version>=INPUT_GAMEPAD_VERSION;
         ReleaseSRWLockExclusive(&d->input_lock);
         if (changed) PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
         Sleep(100);
@@ -3862,6 +3914,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             agent_overlay_destroy(d->agent_overlay);
             d->agent_overlay = NULL;
             d->stop = TRUE;
+            idd_poll_gamepads(d);
             if (d->shared_wake) SetEvent(d->shared_wake);
             idd_update_relative_mouse(d);
         }

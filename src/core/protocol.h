@@ -24,7 +24,9 @@
 #define INPUT_GAMEPAD_STATE    34 /* Add a slot index, 0 through 3. */
 #define INPUT_GAMEPAD_DISCONNECT 38
 #define INPUT_GAMEPAD_RESET    39
+#define INPUT_GAMEPAD_RUMBLE   40
 #define INPUT_GAMEPAD_VERSION  1
+#define INPUT_GAMEPAD_RUMBLE_VERSION 2
 #define INPUT_GAMEPAD_SLOTS    4
 #define INPUT_MOUSE_VERSION   1
 #define INPUT_MOUSE_NORMALIZED_VERSION 2
@@ -54,6 +56,8 @@
  * left X/Y in param2 and right X/Y in param3 (low/high 16 bits).
  * GAMEPAD_DISCONNECT: param1 = slot, param2/param3 = 0.
  * GAMEPAD_RESET: neutralize all connected pads, all parameters zero.
+ * GAMEPAD_RUMBLE (guest to host, version 2): param1 = slot, param2 =
+ * 16-bit left/right motor speeds (low/high), param3 = 0.
  */
 #pragma pack(push, 1)
 typedef struct {
@@ -70,6 +74,13 @@ typedef struct {
     int16_t left_x, left_y, right_x, right_y;
 } AsbGamepadState;
 #pragma pack(pop)
+
+static inline InputPacket asb_gamepad_rumble_packet(unsigned slot, uint16_t left, uint16_t right)
+{
+    InputPacket packet = { INPUT_MAGIC, INPUT_GAMEPAD_RUMBLE, slot,
+        left | ((uint32_t)right << 16), 0 };
+    return packet;
+}
 
 static inline InputPacket asb_gamepad_packet(unsigned slot, const AsbGamepadState *state)
 {

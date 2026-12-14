@@ -44,7 +44,7 @@ void asb_input_router_gamepads(AsbInputRouter *r,const AsbGamepadState *states,u
     }
 }
 
-static int release(AsbInputRouter *r)
+int asb_input_router_release(AsbInputRouter *r)
 {
     int ok=1;
     for (uint32_t e=0;e<2;++e) for (uint32_t k=0;k<256;++k)
@@ -68,7 +68,7 @@ static uint32_t transfer(AsbInputRouter *r,uint32_t owner)
     r->transition=owner+1;
     if (!++r->sequence) ++r->sequence;
     r->transition_id=r->sequence|0x80000000u;
-    if (!release(r) || !emit(r,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,r->transition_id,0)) {
+    if (!asb_input_router_release(r) || !emit(r,INPUT_MOUSE_QUERY,INPUT_MOUSE_NORMALIZED_VERSION,r->transition_id,0)) {
         asb_input_router_disconnect(r);
         return 29;
     }

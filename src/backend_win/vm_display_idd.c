@@ -41,18 +41,14 @@
 #include "asb_core.h"
 #include "../core/protocol.h"
 #include "../core/frame_rle.h"
-#include "../core/api_json.h"
 #include "../../tools/transport/asb_automation.h"
 #include "vm_clipboard.h"
-#include "vm_agent.h"
 #include "hcs_vm.h"
 #include "ui.h"
 #include "resource.h"
-#include "gpu_broker.h"
+#include "viewer_ipc.h"
 #include "agent_overlay.h"
-#include "asb_events.h"
 #include "headless_vm.h"
-#include "file_transfer.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -126,7 +122,6 @@ typedef struct AudioFrameHeader {
 
 /* ---- Window messages ---- */
 
-#define WM_VM_DISPLAY_CLOSED    (WM_APP + 5)
 #define WM_IDD_FRAME_READY      (WM_USER + 100)
 #define WM_IDD_TITLE_CHANGED    (WM_USER + 110)
 #define WM_IDD_FOCUS            (WM_USER + 101)
@@ -222,15 +217,13 @@ typedef enum {
 } IddStreamCompression;
 
 struct VmDisplayIdd {
-    AsbInputSession *input;
+    BOOL input_attached;
     UINT64       vm_id;
-    UINT_PTR     token;
     wchar_t      vm_name[256];     /* copy of vm->name for safe logging after VM teardown */
     GUID         runtime_id;       /* copy of vm->runtime_id for safe HvSocket after teardown */
     wchar_t      os_type[32];      /* copy of vm->os_type for picking the service GUID variant */
     wchar_t      gpu_id[512];
     HINSTANCE    hInstance;
-    HWND         main_hwnd;
     HWND         hwnd;
     volatile BOOL open;
     volatile BOOL stop;
@@ -332,7 +325,6 @@ struct VmDisplayIdd {
     BOOL           tracking;        /* TrackMouseEvent active */
 
     /* Keyboard hotkey handling */
-    wchar_t        vhdx_path[MAX_PATH]; /* copy of vm->vhdx_path for settings file */
     volatile BOOL  transmit_hotkeys; /* TRUE = capture host hotkeys + send to guest */
     volatile BOOL  input_focused;    /* TRUE while our top-level window is active */
     HHOOK          kbd_hook;          /* WH_KEYBOARD_LL handle, NULL when not installed */
@@ -597,12 +589,12 @@ static void idd_log_compression_setting(VmDisplayIdd *d)
 
 static BOOL send_input_locked(VmDisplayIdd *d,UINT32 type,UINT32 p1,UINT32 p2,UINT32 p3)
 {
-    if (!d->input) return FALSE;
+    if (!d->input_attached) return FALSE;
     if (type==ASB_INPUT_USER_GRANT || type==ASB_INPUT_USER_REVOKE || type==ASB_INPUT_USER_CANCEL)
-        return !asb_input_control(d->input,type,p1);
+        return SUCCEEDED(viewer_call((ViewerRequest){.operation=VIEW_INPUT_CONTROL,.value=type,.work=p1},NULL,0));
     InputPacket packet={INPUT_MAGIC,type,p1,p2,p3};
-    DWORD error=asb_input_send(d->input,FALSE,0,&packet);
-    return !error || error==ERROR_ACCESS_DENIED;
+    HRESULT hr=viewer_call((ViewerRequest){.operation=VIEW_INPUT_SEND,.packet=packet},NULL,0);
+    return SUCCEEDED(hr) || hr==E_ACCESSDENIED;
 }
 
 static BOOL send_input(VmDisplayIdd *d, UINT32 type, UINT32 p1, UINT32 p2, UINT32 p3)
@@ -677,8 +669,7 @@ static VOID CALLBACK idd_sample_gamepads(PTP_CALLBACK_INSTANCE instance, PVOID c
 {
     (void)instance;
     (void)context;
-    /* Only one callback samples at a time. This state is shared across viewers
-       so switching guests cannot start a second XInput poll. */
+    /* Keep the focused viewer from starting overlapping XInput polls. */
     static struct {
         BOOL connected;
         ULONGLONG next_probe, change_at;
@@ -764,7 +755,11 @@ static void idd_poll_gamepads(VmDisplayIdd *d)
 
     active = active && !d->gamepads_disabled;
     AcquireSRWLockShared(&d->input_lock);
-    asb_input_gamepads(d->input, forward, connected, d->hwnd, active ? idd_set_gamepad_rumble : NULL);
+    ViewerRequest query={.operation=VIEW_GAMEPADS,.value=connected,.work=(forward?1u:0u)|(active?2u:0u)};
+    UINT32 motors[INPUT_GAMEPAD_SLOTS]={0};
+    if (forward) memcpy(query.pads,forward,sizeof(query.pads));
+    if (d->input_attached) viewer_call(query,motors,sizeof(motors));
+    idd_set_gamepad_rumble(d->hwnd,active?motors:NULL);
     ReleaseSRWLockShared(&d->input_lock);
 }
 
@@ -882,68 +877,10 @@ static void idd_flush_mouse_buttons(VmDisplayIdd *d)
  * display opens, so both new and pre-existing VMs get one on demand.
  * ================================================================== */
 
-static void idd_display_settings_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_chars)
-{
-    wchar_t dir[MAX_PATH];
-    const wchar_t *last_slash;
-    wcscpy_s(dir, MAX_PATH, vhdx_path);
-    last_slash = wcsrchr(dir, L'\\');
-    if (last_slash) dir[last_slash - dir] = L'\0';
-    swprintf_s(out, out_chars, L"%s\\display_settings.json", dir);
-}
-
 static BOOL idd_display_settings_save(VmDisplayIdd *d)
 {
-    wchar_t path[MAX_PATH];
-    wchar_t temporary[MAX_PATH];
-    FILE *f;
-    BOOL ok;
-    if (!d->vhdx_path[0]) return FALSE;
-    idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
-    if (swprintf_s(temporary, MAX_PATH, L"%s.tmp", path) < 0) return FALSE;
-    if (_wfopen_s(&f, temporary, L"w") != 0 || !f) return FALSE;
-    ok = fprintf(f, "{\"transmitKeyboardHotkeys\":%d,\"shareClipboard\":%d,\"losslessCompression\":%d}\n",
-                 d->transmit_hotkeys ? 1 : 0, d->share_clipboard ? 1 : 0,
-                 d->lossless_compression ? 1 : 0) > 0;
-    if (fclose(f) != 0) ok = FALSE;
-    if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return TRUE;
-    DeleteFileW(temporary);
-    return FALSE;
-}
-
-static void idd_display_settings_load_or_create(VmDisplayIdd *d)
-{
-    wchar_t path[MAX_PATH];
-    FILE *f;
-    wchar_t buf[512];
-    size_t length;
-    int value;
-
-    d->transmit_hotkeys = FALSE;
-    d->share_clipboard = TRUE;
-    d->lossless_compression = FALSE;
-    if (!d->vhdx_path[0]) return;
-    idd_display_settings_path(d->vhdx_path, path, MAX_PATH);
-
-    if (_wfopen_s(&f, path, L"rt, ccs=UTF-8") != 0 || !f) {
-        idd_display_settings_save(d);
-        return;
-    }
-    length = fread(buf, sizeof(wchar_t), ARRAYSIZE(buf) - 1, f);
-    buf[length] = L'\0';
-    if (!ferror(f) && feof(f)) {
-        if (api_json_get_bool(buf, L"transmitKeyboardHotkeys", &value) ||
-            api_json_get_int(buf, L"transmitKeyboardHotkeys", &value))
-            d->transmit_hotkeys = value != 0;
-        if (api_json_get_bool(buf, L"shareClipboard", &value) ||
-            api_json_get_int(buf, L"shareClipboard", &value))
-            d->share_clipboard = value != 0;
-        if (api_json_get_bool(buf, L"losslessCompression", &value) ||
-            api_json_get_int(buf, L"losslessCompression", &value))
-            d->lossless_compression = value != 0;
-    }
-    fclose(f);
+    UINT flags=(d->transmit_hotkeys?1u:0u)|(d->share_clipboard?2u:0u)|(d->lossless_compression?4u:0u);
+    return SUCCEEDED(viewer_command(VIEW_SETTINGS,flags));
 }
 
 /* ==================================================================
@@ -1246,7 +1183,7 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
     if (d->mouse_sync_pending) idd_update_relative_mouse(d);
     AcquireSRWLockExclusive(&d->input_lock);
     AsbInputStatus status;
-    asb_input_status(d->input,&status);
+    viewer_input_status(&status);
     LONG state=status.flags&ASB_STATUS_AGENT_HAS_CONTROL?ASB_CONTROL_AGENT:
         status.flags&ASB_STATUS_USER_PAUSED?ASB_CONTROL_USER:ASB_CONTROL_AVAILABLE;
     LONG waiting=!!(status.flags&ASB_STATUS_AGENT_WAITING);
@@ -1260,14 +1197,14 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
     }
     if (InterlockedExchange(&d->agent_x,(LONG)status.x)!=(LONG)status.x) changed=TRUE;
     if (InterlockedExchange(&d->agent_y,(LONG)status.y)!=(LONG)status.y) changed=TRUE;
-    while (asb_input_poll(d->input,&packet)) {
+    while (d->input_attached && SUCCEEDED(viewer_call((ViewerRequest){.operation=VIEW_INPUT_POLL},&packet,sizeof(packet))) && packet.magic==INPUT_MAGIC) {
         if (packet.type==INPUT_MOUSE_POSITION_REPLY && d->mouse_sync_pending &&
             d->input_socket==d->mouse_sync_socket && packet.param3==d->mouse_sync_id) {
             position_reply=packet;received=TRUE;
         }
     }
-    if (d->pending_agent_command && d->input) {
-        asb_input_control(d->input,d->pending_agent_command,d->pending_agent_work);
+    if (d->pending_agent_command && d->input_attached) {
+        viewer_call((ViewerRequest){.operation=VIEW_INPUT_CONTROL,.value=d->pending_agent_command,.work=d->pending_agent_work},NULL,0);
         d->pending_agent_command=0;
     }
     BOOL disconnected=d->input_socket==INVALID_SOCKET;
@@ -1370,18 +1307,13 @@ static SOCKET connect_to_hv_service(const GUID *vm_runtime_id, const GUID *servi
 static DWORD WINAPI idd_input_thread_proc(LPVOID param)
 {
     VmDisplayIdd *d=param;
-    AsbHeadlessTarget target={0};
-    target.id=d->vm_id;target.runtime=d->runtime_id;
-    wcscpy_s(target.name,ARRAYSIZE(target.name),d->vm_name);
-    wcscpy_s(target.os_type,ARRAYSIZE(target.os_type),d->os_type);
-    AsbInputSession *input=asb_input_session(&target);
-    asb_input_viewer(input,TRUE);
+    BOOL attached=SUCCEEDED(viewer_command(VIEW_INPUT_ATTACH,0));
     AcquireSRWLockExclusive(&d->input_lock);
-    d->input=input;
+    d->input_attached=attached;
     ReleaseSRWLockExclusive(&d->input_lock);
     while (!d->stop) {
         AsbInputStatus status;
-        asb_input_status(input,&status);
+        viewer_input_status(&status);
         AcquireSRWLockExclusive(&d->input_lock);
         BOOL changed=d->input_socket!=status.connection || d->keyboard_version!=(int)status.keyboard_version;
         if (changed) ZeroMemory(d->held_down,sizeof(d->held_down));
@@ -1394,13 +1326,11 @@ static DWORD WINAPI idd_input_thread_proc(LPVOID param)
         Sleep(100);
     }
     AcquireSRWLockExclusive(&d->input_lock);
-    d->input=NULL;d->input_socket=INVALID_SOCKET;
+    d->input_attached=FALSE;d->input_socket=INVALID_SOCKET;
     d->keyboard_version=1;d->mouse_version=0;
     d->gamepad_supported=FALSE;
     ZeroMemory(d->held_down,sizeof(d->held_down));
     ReleaseSRWLockExclusive(&d->input_lock);
-    asb_input_viewer(input,FALSE);
-    asb_input_release(input);
     PostMessageW(d->hwnd,WM_IDD_INPUT_READY,0,0);
     return 0;
 }
@@ -1665,16 +1595,6 @@ static BOOL d3d_compile_shader(const char *hlsl, const char *entry,
     return TRUE;
 }
 
-typedef struct {
-    HANDLE resource;
-    GUID vm_id;
-    UINT64 process_id;
-    UINT64 guest_handle;
-    ACCESS_MASK access;
-    UINT flags;
-} IddDuplicateResource;
-
-C_ASSERT(sizeof(IddDuplicateResource) == 48);
 C_ASSERT(sizeof(DisplayGpuPacket) == 68);
 
 static HRESULT idd_shared_unlock(VmDisplayIdd *d, IddSharedSlot *slot)
@@ -1925,7 +1845,7 @@ static BOOL idd_send_gpu(SOCKET s, const DisplayGpuPacket *packet)
 }
 
 static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
-                                    const DisplayGpuPacket *caps, AsbGpuBroker **broker)
+                                    const DisplayGpuPacket *caps, BOOL *broker)
 {
     IDXGIDevice *dxgi = NULL;
     IDXGIAdapter *adapter = NULL;
@@ -1948,8 +1868,8 @@ static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
     if (SUCCEEDED(hr)) hr = IDXGIDevice_GetAdapter(dxgi, &adapter);
     if (SUCCEEDED(hr)) hr = IDXGIAdapter_GetDesc(adapter, &desc);
     if (SUCCEEDED(hr)) {
-        *broker = asb_gpu_broker_open(&d->runtime_id, desc.AdapterLuid);
-        if (!*broker) hr = E_ACCESSDENIED;
+        hr=viewer_call((ViewerRequest){.operation=VIEW_GPU_OPEN,.adapter=desc.AdapterLuid},NULL,0);
+        *broker=SUCCEEDED(hr);
     }
     EnterCriticalSection(&d->frame_cs);
     if (d->stop || d->frame_socket != socket || d->shared_disabled) hr = E_ABORT;
@@ -1971,8 +1891,8 @@ static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
     reply.status = (UINT32)hr;
     reply.handle = 0;
     if (FAILED(hr)) {
-        asb_gpu_broker_close(*broker);
-        *broker = NULL;
+        if (*broker) viewer_command(VIEW_GPU_CLOSE,0);
+        *broker = FALSE;
         ui_log(L"IDD: Linux GPU import unavailable (0x%08X); using socket frames.", hr);
     }
     if (context) ID3D11DeviceContext4_Release(context);
@@ -1983,7 +1903,7 @@ static BOOL idd_shared_start_linux(VmDisplayIdd *d, SOCKET socket,
 }
 
 static BOOL idd_shared_import_linux(VmDisplayIdd *d, SOCKET socket,
-                                    const DisplayGpuPacket *offer, AsbGpuBroker *broker)
+                                    const DisplayGpuPacket *offer)
 {
     DisplayGpuPacket reply = *offer;
     ID3D11Device5 *device = NULL;
@@ -2003,8 +1923,13 @@ static BOOL idd_shared_import_linux(VmDisplayIdd *d, SOCKET socket,
         !(is_fence ? d->shared_slots[index].fence != NULL : d->shared_slots[index].texture != NULL))
         hr = d->device->lpVtbl->QueryInterface(d->device, &IID_ID3D11Device5, (void **)&device);
     LeaveCriticalSection(&d->frame_cs);
-    if (SUCCEEDED(hr)) hr = asb_gpu_broker_import(broker, offer->handle, is_fence,
-        offer->width, offer->height, offer->format, &handle);
+    if (SUCCEEDED(hr)) {
+        UINT64 imported=0;
+        ViewerRequest request={.operation=VIEW_GPU_IMPORT,.handle=offer->handle,.value=is_fence,
+                               .width=offer->width,.height=offer->height,.format=offer->format};
+        hr=viewer_call(request,&imported,sizeof(imported));
+        handle=(HANDLE)(UINT_PTR)imported;
+    }
     if (SUCCEEDED(hr)) {
         if (is_fence) hr = ID3D11Device5_OpenSharedFence(device, handle, &IID_ID3D11Fence, (void **)&fence);
         else hr = ID3D11Device5_OpenSharedResource1(device, handle, &IID_ID3D11Texture2D, (void **)&texture);
@@ -2133,9 +2058,6 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow)
 
 static BOOL idd_shared_offer(VmDisplayIdd *d, SOCKET s, const DisplayGpuPacket *caps, UINT index)
 {
-    typedef LONG (WINAPI *DuplicateFn)(IddDuplicateResource *);
-    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
-    DuplicateFn duplicate = gdi ? (DuplicateFn)GetProcAddress(gdi, "D3DKMTDuplicateHandle") : NULL;
     ID3D11Texture2D *texture = NULL;
     ID3D11ShaderResourceView *srv = NULL;
     IDXGIKeyedMutex *mutex = NULL;
@@ -2144,11 +2066,9 @@ static BOOL idd_shared_offer(VmDisplayIdd *d, SOCKET s, const DisplayGpuPacket *
     IDXGIAdapter *adapter = NULL;
     DXGI_ADAPTER_DESC adapter_desc;
     D3D11_TEXTURE2D_DESC desc = {0};
-    IddDuplicateResource args = {0};
     DisplayGpuPacket offer = {0};
     HANDLE handle = NULL;
     HRESULT hr = E_NOTIMPL;
-    LONG status;
 
     EnterCriticalSection(&d->frame_cs);
     offer.magic = DISPLAY_GPU_MAGIC;
@@ -2161,7 +2081,7 @@ static BOOL idd_shared_offer(VmDisplayIdd *d, SOCKET s, const DisplayGpuPacket *
         hr = (HRESULT)caps->status;
         goto done;
     }
-    if (d->shared_disabled || !d->device || !d->shared_thread || !duplicate || !caps->process_id ||
+    if (d->shared_disabled || !d->device || !d->shared_thread || !caps->process_id ||
         !caps->width || !caps->height || caps->width > DISPLAY_MAX_WIDTH ||
         caps->height > DISPLAY_MAX_HEIGHT ||
         (caps->format != DXGI_FORMAT_B8G8R8A8_UNORM &&
@@ -2199,14 +2119,11 @@ static BOOL idd_shared_offer(VmDisplayIdd *d, SOCKET s, const DisplayGpuPacket *
             DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &handle);
     if (FAILED(hr)) goto done;
 
-    args.resource = handle;
-    args.vm_id = d->runtime_id;
-    args.process_id = caps->process_id;
-    args.flags = 1;
-    status = duplicate(&args);
-    hr = status < 0 ? HRESULT_FROM_NT(status) : (args.guest_handle ? S_OK : E_FAIL);
+    UINT64 shared=0;
+    hr=viewer_call((ViewerRequest){.operation=VIEW_GPU_OFFER,.handle=(UINT_PTR)handle,
+        .guest_pid=caps->process_id},&shared,sizeof(shared));
     if (FAILED(hr)) goto done;
-    offer.handle = args.guest_handle;
+    offer.handle=shared;
     offer.width = caps->width;
     offer.height = caps->height;
     offer.format = caps->format;
@@ -2976,17 +2893,13 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
     VmDisplayIdd *d = (VmDisplayIdd *)param;
     WSADATA wsa;
     AsbFrameBuffer pixels = {0}, encoded = {0};
-    AsbGpuBroker *broker = NULL;
+    BOOL broker = FALSE;
     HANDLE input_thread;
 
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
     /* Tell the agent to respawn input helper in console session */
-    VmInstance *vm = asb_find_vm_by_id(d->vm_id);
-    if (!d->stop && vm && vm->agent_online) {
-        idd_log(d, L"Sending idd_connect to agent...");
-        vm_agent_send(vm, "idd_connect", NULL, 0, 5000);
-    }
+    if (!d->stop) viewer_command(VIEW_IDD_CONNECT,0);
 
     input_thread = CreateThread(NULL, 0, idd_input_thread_proc, d, 0, NULL);
     if (!input_thread) {
@@ -3036,11 +2949,12 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         }
 
         const BOOL compression_enabled = InterlockedCompareExchange(&d->lossless_compression, 0, 0);
-        vm = asb_find_vm_by_id(d->vm_id);
+        ViewerInfo info;
+        BOOL have_info=viewer_info(&info);
         EnterCriticalSection(&d->frame_cs);
-        if (!d->stop && d->shared_thread && vm && vm->running &&
-            wcscmp(d->gpu_id, vm->gpu_id) != 0) {
-            wcscpy_s(d->gpu_id, ARRAYSIZE(d->gpu_id), vm->gpu_id);
+        if (!d->stop && d->shared_thread && have_info &&
+            wcscmp(d->gpu_id, info.gpu_id) != 0) {
+            wcscpy_s(d->gpu_id, ARRAYSIZE(d->gpu_id), info.gpu_id);
             InterlockedExchange(&d->gpu_refresh_requested, 1);
             SetEvent(d->shared_wake);
             while (d->gpu_refresh_requested && !d->stop)
@@ -3058,7 +2972,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         LeaveCriticalSection(&d->frame_cs);
         DWORD send_timeout = 1000;
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_timeout, sizeof(send_timeout));
-        if (vm && vm->gpu_mode == GPU_DEFAULT && !d->shared_disabled) {
+        if (have_info && info.gpu_mode == GPU_DEFAULT && !d->shared_disabled) {
             static volatile LONG gpu_session_id;
             DisplayGpuPacket query = {0};
             query.magic = DISPLAY_GPU_MAGIC;
@@ -3127,7 +3041,7 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
                     }
                     if (slot != DISPLAY_GPU_SLOTS) break;
                 } else if (packet.type == DISPLAY_GPU_OFFER && broker) {
-                    if (!idd_shared_import_linux(d, s, &packet, broker)) break;
+                    if (!idd_shared_import_linux(d, s, &packet)) break;
                 } else if (packet.type == DISPLAY_GPU_READY && !broker) {
                     BOOL ready = TRUE;
                     UINT slot;
@@ -3379,8 +3293,8 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
         idd_set_stream_compression(d, IDD_STREAM_UNKNOWN);
         idd_shared_release(d);
         LeaveCriticalSection(&d->frame_cs);
-        asb_gpu_broker_close(broker);
-        broker = NULL;
+        if (broker) viewer_command(VIEW_GPU_CLOSE,0);
+        broker = FALSE;
         d->frame_connected = FALSE;
         d->cursor_visible = TRUE;
         PostMessageW(d->hwnd, WM_IDD_CURSOR_CHANGED, 0, 0);
@@ -3530,7 +3444,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         d->render_retry_at = GetTickCount64() + 1000;
     }
     if (SUCCEEDED(apartment))
-        d->agent_overlay = agent_overlay_create(d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS,d->vm_id);
+        d->agent_overlay = agent_overlay_create(d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS);
 
     /* Start the recv thread now that the window and D3D11 are ready */
     d->shared_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -3627,7 +3541,7 @@ static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
     agent_overlay_set_fullscreen(d->agent_overlay,d->fullscreen);
     idd_update_display_size(d,FALSE);
     idd_update_relative_mouse(d);
-    asb_events_changed();
+    viewer_command(VIEW_HEARTBEAT,VIEWER_VISIBLE|(d->fullscreen?VIEWER_IN_FULLSCREEN:0));
     return d->fullscreen==enabled;
 }
 
@@ -3635,12 +3549,14 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
 {
     *enabled = 4 | 8 | 16;  /* clipboard, hotkeys, audio */
     *checked = 0;
-    if (asb_vm_sas_supported((AsbVm)asb_find_vm_by_id(d->vm_id))) *enabled|=1;
+    ViewerInfo info={0};
+    viewer_info(&info);
+    if (info.sas) *enabled|=1;
     if (d->shared_ready && d->shared_resize && !d->shared_disabled &&
         (d->shared_front>=0 || d->shared_pending>=0)) *enabled|=2;
     if (idd_can_toggle_compression(d)) *enabled|=32;
     if (d->gamepad_supported) *enabled|=64;
-    if (agent_overlay_is_ready(d->agent_overlay) && asb_file_supported(d->vm_id)) *enabled|=128;
+    if (agent_overlay_is_ready(d->agent_overlay) && info.files) *enabled|=128;
     if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
     if (d->share_clipboard) *checked|=4;
     if (d->transmit_hotkeys) *checked|=8;
@@ -3709,7 +3625,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 (agent_overlay_is_ready(d->agent_overlay)?MF_ENABLED:MF_GRAYED));
             CheckMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND | (d->fullscreen?MF_CHECKED:MF_UNCHECKED));
             if (!_wcsicmp(d->os_type, L"Windows")) {
-                int state = asb_vm_display_monitor_state((AsbVm)asb_find_vm_by_id(d->vm_id));
+                ViewerInfo info;
+                int state=viewer_info(&info)?info.monitor:-1;
                 EnableMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state >= 0 ? MF_ENABLED : MF_GRAYED));
                 CheckMenuItem(menu, IDM_AUTO_DISPLAYS, MF_BYCOMMAND | (state > 0 ? MF_CHECKED : MF_UNCHECKED));
             }
@@ -3717,7 +3634,8 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_SYSCOMMAND:
         if (d && (wp & 0xFFF0) == IDM_FILE_TRANSFER) {
-            if (!asb_file_supported(d->vm_id)) return 0;
+            ViewerInfo info;
+            if (!viewer_info(&info) || !info.files) return 0;
             AsbHeadlessTarget target={0};target.id=d->vm_id;target.runtime=d->runtime_id;
             wcscpy_s(target.name,ARRAYSIZE(target.name),d->vm_name);
             wcscpy_s(target.os_type,ARRAYSIZE(target.os_type),d->os_type);
@@ -3730,14 +3648,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_SEND_SAS) {
-            if (FAILED(asb_vm_send_sas((AsbVm)asb_find_vm_by_id(d->vm_id))))
+            if (FAILED(viewer_command(VIEW_SAS,0)))
                 idd_log(d, L"Could not queue Ctrl+Alt+Del.");
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_AUTO_DISPLAYS) {
-            AsbVm vm = (AsbVm)asb_find_vm_by_id(d->vm_id);
-            int state = asb_vm_display_monitor_state(vm);
-            if (state >= 0 && FAILED(asb_vm_set_display_monitor_enabled(vm, !state)))
+            ViewerInfo info;
+            if (viewer_info(&info) && info.monitor>=0 && FAILED(viewer_command(VIEW_MONITOR,!info.monitor)))
                 idd_log(d, L"Could not queue the display watcher setting.");
             return 0;
         }
@@ -3830,8 +3747,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_CLOSE:
         if (d) {
-            BOOL user_initiated = d->open;
-
             RemoveClipboardFormatListener(hwnd);
 
             /* Remove the hotkey hook and release any keys still held in the
@@ -3899,10 +3814,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 d->guest_cursor = NULL;
             }
 
-            /* Notify main UI only if user closed the window */
-            if (user_initiated && d->main_hwnd && d->vm_id)
-                PostMessageW(d->main_hwnd, WM_VM_DISPLAY_CLOSED,
-                             (WPARAM)d->token, (LPARAM)d->vm_id);
         }
         DestroyWindow(hwnd);
         return 0;
@@ -4303,10 +4214,10 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
  * Public API
  * ================================================================== */
 
-static volatile LONG64 g_next_display_token;
-UINT_PTR vm_display_idd_token(VmDisplayIdd *display) { return display ? display->token : 0; }
+HANDLE vm_display_idd_thread(VmDisplayIdd *d) { return d->window_thread; }
 
-VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd)
+
+VmDisplayIdd *vm_display_idd_create(const ViewerInfo *vm, HINSTANCE hInstance)
 {
     VmDisplayIdd *d;
 
@@ -4318,15 +4229,12 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
                                    sizeof(VmDisplayIdd));
     if (!d) return NULL;
 
-    d->vm_id        = vm->unique_id;
-    d->token        = ((UINT_PTR)InterlockedIncrement64(&g_next_display_token) << 1) | 1;
-    wcscpy_s(d->vm_name, 256, vm->name);
-    wcscpy_s(d->vhdx_path, MAX_PATH, vm->vhdx_path);
-    d->runtime_id   = vm->runtime_id;
-    wcscpy_s(d->os_type, 32, vm->os_type);
+    d->vm_id        = vm->target.id;
+    wcscpy_s(d->vm_name, 256, vm->target.name);
+    d->runtime_id   = vm->target.runtime;
+    wcscpy_s(d->os_type, 32, vm->target.os_type);
     wcscpy_s(d->gpu_id, 512, vm->gpu_id);
     d->hInstance    = hInstance;
-    d->main_hwnd   = main_hwnd;
     d->open         = TRUE;
     d->stop         = FALSE;
     InitializeSRWLock(&d->input_lock);
@@ -4341,7 +4249,9 @@ VmDisplayIdd *vm_display_idd_create(VmInstance *vm, HINSTANCE hInstance, HWND ma
     d->agent_control = d->agent_x = d->agent_y = -1;
     d->agent_finished = TRUE;
 
-    idd_display_settings_load_or_create(d);
+    d->transmit_hotkeys=!!(vm->settings&1);
+    d->share_clipboard=!!(vm->settings&2);
+    d->lossless_compression=!!(vm->settings&4);
 
     /* Initialize frame buffer at default resolution */
     d->frame_width  = DEFAULT_WIDTH;
@@ -4425,11 +4335,6 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
         HeapFree(GetProcessHeap(), 0, display->frame_buf);
 
     HeapFree(GetProcessHeap(), 0, display);
-}
-
-BOOL vm_display_idd_is_active(VmDisplayIdd *display)
-{
-    return display && display->open && !display->stop;
 }
 
 BOOL vm_display_idd_is_open(VmDisplayIdd *display)

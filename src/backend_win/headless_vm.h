@@ -29,6 +29,8 @@ ASB_API void asb_input_release(AsbInputSession *session);
 ASB_API void asb_input_viewer(AsbInputSession *session,BOOL attached);
 ASB_API void asb_input_gamepads(AsbInputSession *session,const AsbGamepadState *states,UINT32 connected,
                                HWND viewer,AsbGamepadRumble rumble);
+ASB_API void asb_input_sample_gamepads(AsbInputSession *session,const AsbGamepadState *states,
+                                      UINT32 connected,BOOL active,UINT32 *motors);
 ASB_API void asb_input_status(AsbInputSession *session,AsbInputStatus *status);
 ASB_API DWORD asb_input_claim(AsbInputSession *session,const AsbInputStatus *context);
 ASB_API DWORD asb_input_control(AsbInputSession *session,UINT32 command,UINT32 work_id);

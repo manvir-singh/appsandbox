@@ -83,6 +83,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AppSandboxPackage", "tools\
 		{CAD43EB2-BBB0-4E15-983D-5C9E88324FC1} = {CAD43EB2-BBB0-4E15-983D-5C9E88324FC1}
 	EndProjectSection
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AppSandboxViewer", "AppSandboxViewer.vcxproj", "{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|ARM64 = Debug|ARM64
@@ -91,6 +93,14 @@ Global
 		Release|x64 = Release|x64
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Debug|ARM64.Build.0 = Debug|ARM64
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Debug|x64.ActiveCfg = Debug|x64
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Debug|x64.Build.0 = Debug|x64
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Release|ARM64.ActiveCfg = Release|ARM64
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Release|ARM64.Build.0 = Release|ARM64
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Release|x64.ActiveCfg = Release|x64
+		{ED17CE24-E2A4-46E3-9707-09D8D32A0B23}.Release|x64.Build.0 = Release|x64
 		{78B9C815-F78D-4F06-BED2-C0FA9620811C}.Debug|ARM64.ActiveCfg = Debug|ARM64
 		{78B9C815-F78D-4F06-BED2-C0FA9620811C}.Debug|ARM64.Build.0 = Debug|ARM64
 		{78B9C815-F78D-4F06-BED2-C0FA9620811C}.Debug|x64.ActiveCfg = Debug|x64

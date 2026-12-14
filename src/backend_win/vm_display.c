@@ -7,6 +7,7 @@
  */
 
 #define COBJMACROS
+#include <winsock2.h>
 #include <initguid.h>
 #include <cguid.h>
 #include "vm_display.h"
@@ -348,11 +349,9 @@ static const IDispatchVtbl g_sink_vtbl = {
 #define RDP_POLL_MS       1000
 struct VmDisplay {
     UINT64              vm_id;
-    UINT_PTR            token;
     HWND                hwnd;          /* main display window           */
     HWND                ax_hwnd;       /* child hosting ActiveX control */
     HWND                btn_toggle;    /* session mode toggle button    */
-    HWND                main_hwnd;     /* parent app window for notifications */
     volatile BOOL       running;
     BOOL                enhanced_mode; /* TRUE = EnhancedSession pipe   */
     LONG                last_connected; /* Last polled Connected state   */
@@ -946,9 +945,13 @@ static DWORD WINAPI display_thread_proc(LPVOID param)
     swprintf_s(pipe_path, 512, L"\\\\.\\pipe\\%s.%s", d->vm_name,
         d->enhanced_mode ? L"EnhancedSession" : L"BasicSession");
 
-    /* Probe pipe existence without consuming the connection.
-       WaitNamedPipeW(path, 0) returns immediately: TRUE = pipe exists, FALSE = not found. */
-    WaitNamedPipeW(pipe_path, 0);
+    /* vmwp can publish the console pipe shortly after reporting the VM running. */
+    for (int attempt=0;d->running && attempt<50;attempt++) {
+        if (WaitNamedPipeW(pipe_path,100)) break;
+        if (GetLastError()!=ERROR_FILE_NOT_FOUND) break;
+        Sleep(100);
+    }
+    if (!d->running) goto show_window;
 
     d->pipe_callback_fired = FALSE;
     d->pipe_timeout_logged = FALSE;
@@ -961,6 +964,8 @@ static DWORD WINAPI display_thread_proc(LPVOID param)
 show_window:
     /* Start polling RDP Connected state */
     SetTimer(d->hwnd, IDT_RDP_POLL, RDP_POLL_MS, NULL);
+
+    if (!d->running) PostMessageW(d->hwnd,WM_CLOSE,0,0);
 
     /* ---- Message pump (runs until WM_QUIT) ---- */
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -988,10 +993,18 @@ fail:
  * Public API
  * ================================================================== */
 
-static volatile LONG64 g_next_display_token;
-UINT_PTR vm_display_token(VmDisplay *display) { return display ? display->token : 0; }
+HANDLE vm_display_thread(VmDisplay *display) { return display->thread; }
 
-VmDisplay *vm_display_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd)
+void vm_display_focus(VmDisplay *display)
+{
+    if (vm_display_is_open(display)) {
+        if (IsIconic(display->hwnd)) ShowWindowAsync(display->hwnd,SW_RESTORE);
+        SetForegroundWindow(display->hwnd);
+    }
+}
+
+
+VmDisplay *vm_display_create(const ViewerInfo *vm, HINSTANCE hInstance)
 {
     VmDisplay *d;
 
@@ -1001,11 +1014,9 @@ VmDisplay *vm_display_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd
                                 sizeof(VmDisplay));
     if (!d) return NULL;
 
-    wcscpy_s(d->vm_name, 256, vm->name);
-    d->vm_id      = vm->unique_id;
-    d->token      = (UINT_PTR)InterlockedIncrement64(&g_next_display_token) << 1;
+    wcscpy_s(d->vm_name, 256, vm->target.name);
+    d->vm_id      = vm->target.id;
     d->hInstance  = hInstance;
-    d->main_hwnd  = main_hwnd;
     d->running    = TRUE;
 
     d->thread = CreateThread(NULL, 0, display_thread_proc, d, 0, NULL);
@@ -1022,8 +1033,7 @@ void vm_display_destroy(VmDisplay *display)
 {
     if (!display) return;
 
-    /* Tell the display thread to close (d->running = FALSE signals
-       programmatic close so WM_CLOSE won't re-notify main_hwnd). */
+    /* Handle a close requested during ActiveX initialization as well. */
     display->running = FALSE;
     if (display->hwnd && IsWindow(display->hwnd))
         PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
@@ -1033,7 +1043,7 @@ void vm_display_destroy(VmDisplay *display)
         DWORD result;
         do {
             result = MsgWaitForMultipleObjects(
-                1, &display->thread, FALSE, 5000, QS_ALLINPUT);
+                1, &display->thread, FALSE, INFINITE, QS_ALLINPUT);
             if (result == WAIT_OBJECT_0 + 1) {
                 MSG msg;
                 while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -1090,9 +1100,6 @@ static LRESULT CALLBACK display_wnd_proc(
     switch (msg) {
     case WM_CLOSE:
         if (d) {
-            /* d->running == FALSE means vm_display_destroy initiated this close.
-               d->running == TRUE means the user clicked X. */
-            BOOL user_initiated = d->running;
             d->running = FALSE;
 
             /* Unadvise event sink */
@@ -1127,10 +1134,6 @@ static LRESULT CALLBACK display_wnd_proc(
                 d->platform_ctx = NULL;
             }
 
-            /* Notify main UI only if user closed the window */
-            if (user_initiated && d->main_hwnd && d->vm_id)
-                PostMessageW(d->main_hwnd, (WM_APP + 5) /*WM_VM_DISPLAY_CLOSED*/,
-                             (WPARAM)d->token, (LPARAM)d->vm_id);
         }
         DestroyWindow(hwnd);
         return 0;

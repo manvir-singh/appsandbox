@@ -20,7 +20,7 @@
 #include "asb_core.h"          /* full API incl. internal VmInstance */
 #include "webview2_bridge.h"   /* json_get_string/int/bool for request bodies */
 #include "prereq.h"            /* prereq_check_all -> VirtualMachinePlatform check */
-#include "vm_display_idd.h"    /* IDD display window, opened on demand via the API */
+#include "viewer_ipc.h"
 #include "agent_version.h"
 #include "headless_vm.h"
 #include "headless_ssh.h"
@@ -75,13 +75,8 @@ static LONG g_sse_count;
 static LONG g_headless_count;
 static LONG g_mcp_count;
 static AsbMcp *g_mcp;
-static HINSTANCE g_hinst;   /* captured in run_headless; passed to vm_display_idd */
-
-/* Per-VM display handles, keyed by VM unique_id (survives g_vms[] compaction). The
-   window runs on its own thread inside vm_display_idd, so it never blocks the
-   single-threaded request loop. Sized to ASB_MAX_VMS; concurrent VMs are capped at
-   16 by the agent table, so this never fills. */
-typedef struct { UINT64 vm_id; VmDisplayIdd *disp; } DisplayEntry;
+/* Viewer processes opened by a headless host, keyed by stable VM ID. */
+typedef struct { UINT64 vm_id; ViewerProcess *disp; } DisplayEntry;
 static DisplayEntry g_displays[ASB_MAX_VMS];
 
 static DisplayEntry *display_find(UINT64 vm_id)
@@ -95,7 +90,7 @@ static DisplayEntry *display_find(UINT64 vm_id)
 static void display_drop(DisplayEntry *e)   /* destroy the window + free the slot */
 {
     if (!e) return;
-    if (e->disp) vm_display_idd_destroy(e->disp);
+    if (e->disp) viewer_close(e->disp);
     e->disp = NULL; e->vm_id = 0;
 }
 /* TRUE if this VM has a live (not user-closed) display window. */
@@ -103,27 +98,25 @@ static BOOL display_is_open(UINT64 vm_id)
 {
     if (g_gui_hwnd) return ui_display_is_open(vm_id);
     DisplayEntry *e = display_find(vm_id);
-    return e && e->disp && vm_display_idd_is_open(e->disp);
+    return e && e->disp && viewer_open(e->disp);
 }
 static BOOL display_is_fullscreen(UINT64 vm_id)
 {
     if (g_gui_hwnd) return ui_display_is_fullscreen(vm_id);
     DisplayEntry *e=display_find(vm_id);
-    return e && vm_display_idd_is_fullscreen(e->disp);
+    return e && viewer_fullscreen(e->disp);
 }
 static BOOL display_set_fullscreen(UINT64 vm_id,BOOL enabled)
 {
     if (g_gui_hwnd) return ui_display_set_fullscreen(vm_id,enabled);
     DisplayEntry *e=display_find(vm_id);
-    return e && vm_display_idd_set_fullscreen(e->disp,enabled);
+    return e && viewer_set_fullscreen(e->disp,enabled);
 }
-/* If the user closed the window (X), vm_display_idd has already stopped its threads
-   and freed the vsock frame connection (WM_CLOSE handler); drop our now-dead handle
-   so the slot frees. Called before acting on any display request. */
+/* Reclaim the slot after a viewer closes or its process exits. */
 static void display_reap_stale(UINT64 vm_id)
 {
     DisplayEntry *e = display_find(vm_id);
-    if (e && e->disp && !vm_display_idd_is_active(e->disp))
+    if (e && e->disp && !viewer_active(e->disp))
         display_drop(e);
 }
 /* A-gate: can this process put a window on a visible desktop? FALSE in a service /
@@ -1382,6 +1375,61 @@ static int handle_request(PHTTP_REQUEST req)
         return 0;
     }
 
+    /* The standalone viewer uses the same authenticated host as the CLI.
+       Include running template builds, which also have an interactive display. */
+    if (verb==HttpVerbGET && !wcscmp(path,L"/v1/viewer/vms")) {
+        pos=sprintf_s(buf,sizeof(buf),"{\"vms\":[");
+        int emitted=0;
+        for (i=0;i<asb_vm_count();i++) {
+            VmInstance *v=asb_vm_instance(asb_vm_get(i));
+            if (!v || !v->running || v->shutdown_requested) continue;
+            char id[ASB_VM_ID_TEXT_SIZE];
+            asb_vm_id_format(v->unique_id,id);
+            pos+=sprintf_s(buf+pos,sizeof(buf)-pos,"%s{\"id\":\"%s\",\"name\":",emitted++?",":"",id);
+            pos=append_wstr(buf,sizeof(buf),pos,v->name);
+            buf[pos++]='}';
+        }
+        strcpy_s(buf+pos,sizeof(buf)-pos,"]}");
+        send_json(req->RequestId,200,"OK",buf);
+        return 0;
+    }
+    if (verb==HttpVerbPOST && !wcscmp(path,L"/v1/viewer/attach")) {
+        wchar_t id[ASB_VM_ID_TEXT_SIZE];
+        int pid=0;
+        const wchar_t *body=request_body();
+        if (!validate_body(body) || !api_json_get_string(body,L"vmId",id,ARRAYSIZE(id)) ||
+            !api_json_get_int(body,L"pid",&pid) || pid<=0) {
+            send_err(req->RequestId,400,"Bad Request","invalid_arg","provide a VM ID and viewer process ID");
+            return 0;
+        }
+        VmInstance *v=asb_find_vm_by_id(asb_vm_id_parse_w(id));
+        if (!v || !v->running || v->shutdown_requested) {
+            send_err(req->RequestId,409,"Conflict","not_running","the selected VM is no longer active");
+            return 0;
+        }
+        BOOL attached=FALSE;
+        if (g_gui_hwnd) attached=ui_display_attach(v,(DWORD)pid);
+        else {
+            DisplayEntry *slot=display_find(v->unique_id);
+            if (!slot) for (i=0;i<ASB_MAX_VMS;i++) {
+                if (!viewer_active(g_displays[i].disp)) { slot=&g_displays[i]; break; }
+            }
+            if (slot) {
+                BOOL basic=v->physical_disk_id[0] && !v->install_complete && !v->idd_ready;
+                ViewerProcess *viewer=viewer_start(v,basic,NULL,(DWORD)pid);
+                if (viewer) {
+                    display_drop(slot);
+                    slot->vm_id=v->unique_id;
+                    slot->disp=viewer;
+                    attached=TRUE;
+                }
+            }
+        }
+        if (attached) send_json(req->RequestId,200,"OK","{\"ok\":true}");
+        else send_err(req->RequestId,409,"Conflict","attach_failed","could not attach the viewer");
+        return 0;
+    }
+
     /* ---- /v1/vms (collection) ---- */
     if (wcscmp(path, L"/v1/vms") == 0 ||
         (wcscmp(path,L"/v1/templates")==0 && verb==HttpVerbPOST)) {
@@ -1843,16 +1891,17 @@ static int handle_request(PHTTP_REQUEST req)
                 }
                 e = display_find(v->unique_id);   /* present => still open (a closed one was reaped above) */
                 if (e) {
-                    vm_display_idd_focus(e->disp);            /* already open -> bring to front */
+                    viewer_focus(e->disp);            /* already open -> bring to front */
                 } else {
-                    int slot; for (slot = 0; slot < ASB_MAX_VMS && g_displays[slot].vm_id; slot++) {}
+                    int slot; for (slot = 0; slot < ASB_MAX_VMS && viewer_active(g_displays[slot].disp); slot++) {}
                     if (slot == ASB_MAX_VMS) {
                         send_err(req->RequestId, 503, "Service Unavailable", "too_many",
                                  "no free display slot");
                         return 0;
                     }
                     e = &g_displays[slot];
-                    e->disp = vm_display_idd_create(v, g_hinst, NULL);
+                    display_drop(e);
+                    e->disp = viewer_start(v,FALSE,NULL,0);
                     if (!e->disp) {
                         e->vm_id = 0;
                         send_err(req->RequestId, 500, "Internal Server Error", "display_failed",
@@ -2288,7 +2337,7 @@ BOOL asb_api_start(HINSTANCE instance, HWND owner)
         g_api_initialized = TRUE;
     }
     g_stop_all = 0;
-    g_hinst = instance;
+    (void)instance;
     g_gui_hwnd = owner;
     g_gui_thread = owner ? GetCurrentThreadId() : 0;
     gen_token();
@@ -2385,7 +2434,6 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
     hlog(L"single-instance lock acquired.");
 
     asb_set_hinstance(hInst);
-    g_hinst = hInst;
 
     bt = CreateThread(NULL, 0, bootstrap_thread, NULL, 0, NULL);
     if (!bt) { hlog(L"FATAL: bootstrap thread failed."); return 1; }

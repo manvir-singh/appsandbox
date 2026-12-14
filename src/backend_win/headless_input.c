@@ -17,6 +17,7 @@ struct AsbInputSession {
     HANDLE thread,stop;
     UINT32 keyboard,mouse,gamepad,barrier_done;
     UINT32 rumble[INPUT_GAMEPAD_SLOTS];
+    BOOL poll_rumble;
     HWND rumble_viewer;
     AsbGamepadRumble set_rumble;
     InputPacket replies[64];
@@ -32,6 +33,7 @@ static void clear_rumble(AsbInputSession *s)
     if (s->set_rumble) s->set_rumble(s->rumble_viewer,NULL);
     s->set_rumble=NULL;
     s->rumble_viewer=NULL;
+    s->poll_rumble=FALSE;
     memset(s->rumble,0,sizeof(s->rumble));
 }
 
@@ -162,10 +164,10 @@ static DWORD WINAPI worker(void *context)
                 if (s->gamepad<INPUT_GAMEPAD_RUMBLE_VERSION) clear_rumble(s);
             } else if (packet.type==INPUT_GAMEPAD_RUMBLE) {
                 unsigned slot=packet.param1;
-                if (s->set_rumble && slot<INPUT_GAMEPAD_SLOTS && !packet.param3 &&
+                if ((s->set_rumble || s->poll_rumble) && slot<INPUT_GAMEPAD_SLOTS && !packet.param3 &&
                     (s->router.gamepads&(1u<<slot)) && s->rumble[slot]!=packet.param2) {
                     s->rumble[slot]=packet.param2;
-                    s->set_rumble(s->rumble_viewer,s->rumble);
+                    if (s->set_rumble) s->set_rumble(s->rumble_viewer,s->rumble);
                 }
                 ReleaseSRWLockExclusive(&s->lock);
                 continue;
@@ -257,6 +259,10 @@ ASB_API void asb_input_viewer(AsbInputSession *s,BOOL attached)
     AcquireSRWLockExclusive(&s->lock);
     if (attached) ++s->viewers;
     else if (s->viewers && !--s->viewers) {
+        /* A viewer can exit with keys held. Preserve keys owned by automation. */
+        if (s->router.owner!=ASB_CONTROL_AGENT && !s->router.transition &&
+            !asb_input_router_release(&s->router) && s->connection!=INVALID_SOCKET)
+            shutdown(s->connection,SD_BOTH);
         static const AsbGamepadState detached[INPUT_GAMEPAD_SLOTS];
         asb_input_router_gamepads(&s->router,detached,0);
         clear_rumble(s);
@@ -273,7 +279,7 @@ ASB_API void asb_input_gamepads(AsbInputSession *s,const AsbGamepadState *states
         asb_input_router_gamepads(&s->router,states,connected);
     if (rumble && !s->retired && s->gamepad>=INPUT_GAMEPAD_RUMBLE_VERSION &&
         (asb_input_router_flags(&s->router)&ASB_STATUS_USER_HAS_CONTROL)) {
-        if (s->rumble_viewer!=viewer) clear_rumble(s);
+        if (s->rumble_viewer!=viewer || s->poll_rumble) clear_rumble(s);
         s->rumble_viewer=viewer;
         s->set_rumble=rumble;
         for (unsigned slot=0;slot<INPUT_GAMEPAD_SLOTS;++slot) {
@@ -283,6 +289,29 @@ ASB_API void asb_input_gamepads(AsbInputSession *s,const AsbGamepadState *states
     } else if (s->rumble_viewer==viewer) {
         clear_rumble(s);
     }
+    ReleaseSRWLockExclusive(&s->lock);
+}
+
+/* A separate viewer samples its motors in the same reply as its gamepad
+   update. Keep device access and XInput callbacks out of the host process. */
+ASB_API void asb_input_sample_gamepads(AsbInputSession *s,const AsbGamepadState *states,
+                                      UINT32 connected,BOOL active,UINT32 *motors)
+{
+    memset(motors,0,INPUT_GAMEPAD_SLOTS*sizeof(*motors));
+    if (!s) return;
+    AcquireSRWLockExclusive(&s->lock);
+    if (!s->retired && s->gamepad>=INPUT_GAMEPAD_VERSION)
+        asb_input_router_gamepads(&s->router,states,connected);
+    BOOL feedback=active && !s->retired && s->gamepad>=INPUT_GAMEPAD_RUMBLE_VERSION &&
+        (asb_input_router_flags(&s->router)&ASB_STATUS_USER_HAS_CONTROL);
+    if (feedback) {
+        if (s->set_rumble) clear_rumble(s);
+        s->poll_rumble=TRUE;
+        for (unsigned slot=0;slot<INPUT_GAMEPAD_SLOTS;slot++) {
+            if (!(s->router.gamepads&(1u<<slot))) s->rumble[slot]=0;
+            motors[slot]=s->rumble[slot];
+        }
+    } else if (s->poll_rumble) clear_rumble(s);
     ReleaseSRWLockExclusive(&s->lock);
 }
 

@@ -64,4 +64,9 @@
 /* Application icon */
 #define IDI_APPSANDBOX          1
 
+#define IDD_VIEWER_PICKER       200
+#define IDC_VIEWER_STATUS       201
+#define IDC_VIEWER_LIST         202
+#define IDC_VIEWER_REFRESH      203
+
 #endif /* RESOURCE_H */

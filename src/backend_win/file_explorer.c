@@ -1,4 +1,5 @@
 #include "file_explorer.h"
+#include "viewer_ipc.h"
 #include "webview2_bridge.h"
 #include "resource.h"
 #include "api_contract.h"
@@ -49,8 +50,8 @@ static wchar_t *response(int id,uint32_t error,const char *body)
 static DWORD WINAPI worker(LPVOID context)
 {
     Request *request=context;Explorer *s=request->state;char *body=NULL;
-    uint32_t error=asb_file_execute_json(&s->target,request->operation,request->body,0,&body);
-    wchar_t *json=response(request->id,error,body);asb_file_free(body);
+    uint32_t error=viewer_files(request->operation,request->body,&body);
+    wchar_t *json=response(request->id,error,body);free(body);
     Reply *reply=json?calloc(1,sizeof(*reply)):NULL;
     AcquireSRWLockExclusive(&s->lock);
     --s->pending;

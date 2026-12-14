@@ -17,8 +17,7 @@
 #include "resource.h"
 #include "hcs_vm.h"
 #include "snapshot.h"
-#include "vm_display.h"
-#include "vm_display_idd.h"
+#include "viewer_ipc.h"
 #include "vm_agent.h"
 #include "webview2_bridge.h"
 #include "monitor_edid.h"
@@ -51,8 +50,8 @@ static int g_min_width = 0;
 static int g_min_height = 0;
 
 /* Display windows (indexed parallel to the library's VM array) */
-static VmDisplay *g_displays[ASB_MAX_VMS];
-static VmDisplayIdd *g_idd_displays[ASB_MAX_VMS];
+static ViewerProcess *g_displays[ASB_MAX_VMS];
+static ViewerProcess *g_idd_displays[ASB_MAX_VMS];
 static UINT64 g_display_vm_ids[ASB_MAX_VMS];
 static unsigned g_core_subscription;
 static LONG g_refresh_pending;
@@ -121,26 +120,25 @@ static void send_templates(void);
 static void safe_destroy_rdp(int idx)
 {
     if (idx >= 0 && idx < ASB_MAX_VMS && g_displays[idx]) {
-        VmDisplay *d = g_displays[idx];
+        ViewerProcess *d = g_displays[idx];
         g_displays[idx] = NULL;
-        vm_display_disconnect(d);
-        vm_display_destroy(d);
+        viewer_close(d);
     }
 }
 
 static void safe_destroy_idd(int idx)
 {
     if (idx >= 0 && idx < ASB_MAX_VMS && g_idd_displays[idx]) {
-        VmDisplayIdd *d = g_idd_displays[idx];
+        ViewerProcess *d = g_idd_displays[idx];
         g_idd_displays[idx] = NULL;
-        vm_display_idd_destroy(d);
+        viewer_close(d);
     }
 }
 
 static void reconcile_displays(void)
 {
-    VmDisplay *rdp[ASB_MAX_VMS] = {0};
-    VmDisplayIdd *idd[ASB_MAX_VMS] = {0};
+    ViewerProcess *rdp[ASB_MAX_VMS] = {0};
+    ViewerProcess *idd[ASB_MAX_VMS] = {0};
     UINT64 ids[ASB_MAX_VMS] = {0};
     int i;
     for (i = 0; i < ASB_MAX_VMS; ++i) {
@@ -738,31 +736,17 @@ static void send_force_stop_check(const VmInstance *vm, BOOL transfers_pending)
 static void do_connect_rdp(int idx)
 {
     VmInstance *v;
-    wchar_t pipe[300];
-    int tries;
     if (idx < 0 || idx >= asb_vm_count()) return;
     v = asb_vm_instance(asb_vm_get(idx));
     if (!v || !v->running) { ui_log(L"VM \"%s\" is not running.", v ? v->name : L"?"); return; }
-    if (g_displays[idx] && vm_display_is_open(g_displays[idx])) {
-        ui_log(L"RDP display already open."); return;
+    if (g_displays[idx] && viewer_active(g_displays[idx])) {
+        viewer_focus(g_displays[idx]); return;
     }
     safe_destroy_rdp(idx);
 
-    /* vmwp.exe creates the pipe a couple of seconds after the VM starts;
-       poll briefly so the first Connect click doesn't race the worker. */
-    swprintf_s(pipe, 300, L"\\\\.\\pipe\\%s.BasicSession", v->name);
-    for (tries = 0; tries < 50; tries++) {
-        if (WaitNamedPipeW(pipe, 0)) break;
-        {
-            DWORD err = GetLastError();
-            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_SEM_TIMEOUT) break;
-        }
-        Sleep(100);
-    }
-
     ui_log(L"Opening RDP basic-session display for \"%s\"...", v->name);
     g_display_vm_ids[idx] = v->unique_id;
-    g_displays[idx] = vm_display_create(v, g_hInstance, g_hwnd_main);
+    g_displays[idx] = viewer_start(v, TRUE, g_hwnd_main, 0);
     if (!g_displays[idx]) ui_log(L"Error: Failed to create RDP display window.");
 }
 
@@ -772,14 +756,14 @@ static void do_connect_idd(int idx)
     if (idx < 0 || idx >= asb_vm_count()) return;
     v = asb_vm_instance(asb_vm_get(idx));
     if (!v || !v->running) { ui_log(L"VM \"%s\" is not running.", v ? v->name : L"?"); return; }
-    if (g_idd_displays[idx] && vm_display_idd_is_active(g_idd_displays[idx])) {
-        vm_display_idd_focus(g_idd_displays[idx]);
+    if (g_idd_displays[idx] && viewer_active(g_idd_displays[idx])) {
+        viewer_focus(g_idd_displays[idx]);
         return;
     }
     safe_destroy_idd(idx);
     ui_log(L"Opening IDD display for \"%s\"...", v->name);
     g_display_vm_ids[idx] = v->unique_id;
-    g_idd_displays[idx] = vm_display_idd_create(v, g_hInstance, g_hwnd_main);
+    g_idd_displays[idx] = viewer_start(v, FALSE, g_hwnd_main, 0);
     if (!g_idd_displays[idx]) ui_log(L"Error: Failed to create IDD display window.");
     asb_events_changed();
 }
@@ -796,12 +780,33 @@ static void do_connect_vm(int idx)
     else do_connect_idd(idx);
 }
 
+BOOL ui_display_attach(VmInstance *vm,DWORD pid)
+{
+    reconcile_displays();
+    int index=asb_vm_index((AsbVm)vm);
+    if (index<0 || !vm->running) return FALSE;
+    BOOL basic=vm->physical_disk_id[0] && !vm->install_complete && !vm->idd_ready;
+    ViewerProcess *viewer=viewer_start(vm,basic,g_hwnd_main,pid);
+    if (!viewer) return FALSE;
+    if (basic) {
+        safe_destroy_rdp(index);
+        g_displays[index]=viewer;
+    } else {
+        safe_destroy_idd(index);
+        g_idd_displays[index]=viewer;
+    }
+    g_display_vm_ids[index]=vm->unique_id;
+    asb_vm_set_display_suppressed((AsbVm)vm,FALSE);
+    asb_events_changed();
+    return TRUE;
+}
+
 BOOL ui_display_is_open(UINT64 id)
 {
     int i;
     for (i = 0; i < ASB_MAX_VMS; ++i)
-        if (g_display_vm_ids[i] == id && g_idd_displays[i])
-            return vm_display_idd_is_open(g_idd_displays[i]);
+        if (g_display_vm_ids[i] == id)
+            return viewer_open(g_idd_displays[i]) || viewer_open(g_displays[i]);
     return FALSE;
 }
 BOOL ui_display_open(UINT64 id)
@@ -813,20 +818,20 @@ BOOL ui_display_open(UINT64 id)
     if (!vm) return FALSE;
     do_connect_vm(asb_vm_index((AsbVm)vm));
     for (i = 0; i < ASB_MAX_VMS; ++i)
-        if (g_display_vm_ids[i] == id && g_idd_displays[i])
-            return vm_display_idd_is_active(g_idd_displays[i]);
+        if (g_display_vm_ids[i] == id)
+            return viewer_active(g_idd_displays[i]) || viewer_active(g_displays[i]);
     return FALSE;
 }
 BOOL ui_display_is_fullscreen(UINT64 id)
 {
     for (int i=0;i<ASB_MAX_VMS;++i)
-        if (g_display_vm_ids[i]==id && g_idd_displays[i]) return vm_display_idd_is_fullscreen(g_idd_displays[i]);
+        if (g_display_vm_ids[i]==id && g_idd_displays[i]) return viewer_fullscreen(g_idd_displays[i]);
     return FALSE;
 }
 BOOL ui_display_set_fullscreen(UINT64 id,BOOL enabled)
 {
     for (int i=0;i<ASB_MAX_VMS;++i)
-        if (g_display_vm_ids[i]==id && g_idd_displays[i]) return vm_display_idd_set_fullscreen(g_idd_displays[i],enabled);
+        if (g_display_vm_ids[i]==id && g_idd_displays[i]) return viewer_set_fullscreen(g_idd_displays[i],enabled);
     return FALSE;
 }
 void ui_display_close(UINT64 id)
@@ -1830,7 +1835,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int i, count = asb_vm_count();
             for (i = 0; i < count; i++) {
                 if (asb_vm_instance(asb_vm_get(i)) != inst) continue;
-                if (g_displays[i] && vm_display_is_open(g_displays[i])) {
+                if (g_displays[i] && viewer_active(g_displays[i])) {
                     ui_log(L"Agent online - switching \"%s\" from RDP to IDD.", inst->name);
                     safe_destroy_rdp(i);
                     do_connect_idd(i);
@@ -1873,7 +1878,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int i, count = asb_vm_count();
             for (i = 0; i < count; i++) {
                 if (asb_vm_instance(asb_vm_get(i)) != inst) continue;
-                if (g_displays[i] && vm_display_is_open(g_displays[i])) {
+                if (g_displays[i] && viewer_active(g_displays[i])) {
                     ui_log(L"Hyper-V Video disabled - switching to IDD.");
                     safe_destroy_rdp(i);
                     do_connect_idd(i);
@@ -1893,8 +1898,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int i, count = asb_vm_count();
             for (i = 0; i < count; i++) {
                 if (asb_vm_instance(asb_vm_get(i)) != inst) continue;
-                if (wp && wp == vm_display_token(g_displays[i])) safe_destroy_rdp(i);
-                else if (wp && wp == vm_display_idd_token(g_idd_displays[i])) safe_destroy_idd(i);
+                if (wp && wp == viewer_token(g_displays[i])) safe_destroy_rdp(i);
+                else if (wp && wp == viewer_token(g_idd_displays[i])) safe_destroy_idd(i);
                 else break;
                 asb_vm_set_display_suppressed((AsbVm)inst, TRUE);
                 asb_events_changed();

@@ -22,5 +22,6 @@ uint32_t asb_input_router_send(AsbInputRouter *router,int agent,uint32_t generat
 void asb_input_router_gamepads(AsbInputRouter *router,const AsbGamepadState *states,uint32_t connected);
 void asb_input_router_observe(AsbInputRouter *router,int agent,const InputPacket *packet);
 void asb_input_router_reply(AsbInputRouter *router,const InputPacket *packet);
+int asb_input_router_release(AsbInputRouter *router);
 void asb_input_router_disconnect(AsbInputRouter *router);
 uint32_t asb_input_router_flags(const AsbInputRouter *router);

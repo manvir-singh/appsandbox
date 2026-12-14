@@ -1,24 +1,23 @@
 #ifndef VM_DISPLAY_H
 #define VM_DISPLAY_H
 
-#include <windows.h>
-#include "hcs_vm.h"
+#include "viewer_ipc.h"
 
 /* Display context for a VM viewer (RDP ActiveX over named pipe). */
 typedef struct VmDisplay VmDisplay;
 
 /* Create and show a display window for the given VM.
    Connects to the VM's RDP pipe (\\.\pipe\<name>.BasicSession).
-   main_hwnd receives WM_VM_DISPLAY_CLOSED when the user closes the window.
    Returns a display context, or NULL on failure. */
-VmDisplay *vm_display_create(VmInstance *vm, HINSTANCE hInstance, HWND main_hwnd);
+VmDisplay *vm_display_create(const ViewerInfo *vm, HINSTANCE hInstance);
 
 /* Close the display window and free resources. */
+void vm_display_focus(VmDisplay *display);
+HANDLE vm_display_thread(VmDisplay *display);
 void vm_display_destroy(VmDisplay *display);
 
 /* Check if the display window is still open. */
 BOOL vm_display_is_open(VmDisplay *display);
-UINT_PTR vm_display_token(VmDisplay *display);
 
 /* Disconnect the RDP session and terminate the pipe connector.
    Call when the VM is exiting so the RDP session doesn't block shutdown. */

@@ -27,14 +27,11 @@
     <ClCompile Include="src\app_win\webview2_bridge.c">
       <Filter>App</Filter>
     </ClCompile>
-    <ClCompile Include="src\backend_win\vm_display.c">
-      <Filter>Backend Win</Filter>
+    <ClCompile Include="src\app_win\viewer_host.c">
+      <Filter>App</Filter>
     </ClCompile>
-    <ClCompile Include="src\backend_win\vm_display_idd.c">
-      <Filter>Backend Win</Filter>
-    </ClCompile>
-    <ClCompile Include="src\backend_win\file_explorer.c">
-      <Filter>Backend Win</Filter>
+    <ClCompile Include="src\app_win\viewer_settings.c">
+      <Filter>App</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
@@ -65,14 +62,8 @@
     <ClInclude Include="src\backend_win\snapshot.h">
       <Filter>Backend Win</Filter>
     </ClInclude>
-    <ClInclude Include="src\backend_win\vm_display.h">
-      <Filter>Backend Win</Filter>
-    </ClInclude>
-    <ClInclude Include="src\backend_win\vm_display_idd.h">
-      <Filter>Backend Win</Filter>
-    </ClInclude>
-    <ClInclude Include="src\backend_win\file_explorer.h">
-      <Filter>Backend Win</Filter>
+    <ClInclude Include="src\app_win\viewer_ipc.h">
+      <Filter>Headers</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

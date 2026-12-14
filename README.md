@@ -110,6 +110,8 @@ Want to give your old VM the new App Sandbox features? Download and run the new 
 
 [Windows] Enter fullscreen mode my right clicking the title bar and selecting borderless fullscreen mode.  To exit this mode hold your mouse up on the top of the screen for about 1 second, then you'll see an option to exit.
 
+On Windows, **Connect** opens the selected VM in `AppSandboxViewer.exe`. You can also start the viewer directly and choose a running VM from the list. App Sandbox must be running under the same Windows account. Closing the viewer leaves the VM running.
+
 When your VM is running and open, right clicking its title bar will show several options like transmit hotkeys, mute audio and match window size where your VM display dynamically resizes to your viewers size.
 
 ### Game controllers on a Windows host
@@ -117,11 +119,10 @@ When your VM is running and open, right clicking its title bar will show several
 1. For a Windows guest, install [ViGEmBus 1.22.0](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0)
    inside the guest, then reopen the VM viewer. Ubuntu guests use the kernel's
    `uinput` driver.
-2. For Steam Input, add App Sandbox to the host Steam library as a non-Steam
-   game, choose a **Gamepad** layout, and launch it from Steam with the overlay
-   enabled. App Sandbox runs elevated, so Steam must be able to attach its
-   overlay to the elevated viewer. Native XInput controllers also work when
-   you launch App Sandbox directly.
+2. For Steam Input, add `AppSandboxViewer.exe` to the host Steam library as a
+   non-Steam game and choose a **Gamepad** layout. Start the VM in App Sandbox,
+   then launch the viewer from Steam with the overlay enabled and select the VM.
+   Native XInput controllers also work when you open the viewer from App Sandbox.
 
 **Forward game controllers** is enabled by default when the guest provides
 controller support. The viewer options can turn it off. The focused guest

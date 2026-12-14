@@ -8,6 +8,7 @@
 #include "WebView2.h"
 #include "agent_overlay.h"
 #include "file_explorer.h"
+#include "viewer_ipc.h"
 #include "headless_vm.h"
 #include "dcomp_c.h"
 #include "webview2_bridge.h"
@@ -17,7 +18,6 @@
 #pragma comment(lib,"dcomp.lib")
 
 struct AgentOverlay {
-    AsbVmId vm_id;
     LONG refs;
     HWND viewer;
     UINT take_message,fullscreen_message,options_message;
@@ -167,7 +167,7 @@ static BOOL refresh_context(AgentOverlay *s,BOOL force)
     if (!force && now<s->context_check) return FALSE;
     s->context_check=now+100;
     AsbInputStatus context;
-    asb_input_context(s->vm_id,&context);
+    viewer_input_status(&context);
     wchar_t json[4096];
     JsonBuilder builder;
     jb_init(&builder,json,ARRAYSIZE(json));
@@ -366,7 +366,7 @@ static const ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl env_
     env_qi,env_addref,env_release,env_invoke
 };
 
-AgentOverlay *agent_overlay_create(HWND viewer,UINT take_message,UINT fullscreen_message,UINT options_message,UINT64 vm_id)
+AgentOverlay *agent_overlay_create(HWND viewer,UINT take_message,UINT fullscreen_message,UINT options_message)
 {
     typedef HRESULT (STDAPICALLTYPE *CreateEnvironment)(PCWSTR,PCWSTR,ICoreWebView2EnvironmentOptions*,
         ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
@@ -377,7 +377,6 @@ AgentOverlay *agent_overlay_create(HWND viewer,UINT take_message,UINT fullscreen
     HRESULT hr;
     if (!s) return NULL;
     s->refs=1;
-    s->vm_id=vm_id;
     s->viewer=viewer;s->take_message=take_message;
     s->fullscreen_message=fullscreen_message;
     s->options_message=options_message;
@@ -396,8 +395,8 @@ AgentOverlay *agent_overlay_create(HWND viewer,UINT take_message,UINT fullscreen
     create=g_loader?(CreateEnvironment)GetProcAddress(g_loader,"CreateCoreWebView2EnvironmentWithOptions"):NULL;
     ReleaseSRWLockExclusive(&g_loader_lock);
     if (!create) { agent_overlay_destroy(s);return NULL; }
-    if (!GetEnvironmentVariableW(L"ProgramData",base,ARRAYSIZE(base))) wcscpy_s(base,ARRAYSIZE(base),L"C:\\ProgramData");
-    swprintf_s(profile,ARRAYSIZE(profile),L"%s\\AppSandbox\\AgentOverlayWebView2Data",base);
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA",base,ARRAYSIZE(base))) { agent_overlay_destroy(s);return NULL; }
+    swprintf_s(profile,ARRAYSIZE(profile),L"%s\\AppSandboxViewer.WebView2",base);
     cb=webview2_callback_new(&env_vtable,&IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,s,state_addref,state_release);
     if (!cb) { agent_overlay_destroy(s);return NULL; }
     hr=create(NULL,profile,NULL,(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*)cb);

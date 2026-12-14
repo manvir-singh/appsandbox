@@ -21,3 +21,14 @@ Please include a little context about the problem, what you
 changed, and any testing you’ve done.
 
 I appreciate you taking the time to share your work—thank you!
+
+## Building the Windows UI
+
+Use a Visual Studio Developer PowerShell with the v143 C++ desktop tools and a Windows SDK that includes C++/WinRT. From the repository root, run the following commands.
+
+```powershell
+msbuild AppSandbox.sln /t:Restore /p:RestorePackagesConfig=true
+msbuild AppSandbox.vcxproj /m /p:Platform=x64 /p:Configuration=Debug
+```
+
+This builds the core, manager and viewer. The manager and viewer each host WinUI 3 controls on their UI thread. The basic-session viewer retains its RDP ActiveX surface and the IDD viewer retains its Direct3D renderer. Headless and GPU broker modes skip WinUI initialization.

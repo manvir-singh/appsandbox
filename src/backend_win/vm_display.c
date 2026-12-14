@@ -12,6 +12,7 @@
 #include <cguid.h>
 #include "vm_display.h"
 #include "ui.h"
+#include "winui_host.h"
 #include <ole2.h>
 #include <oleauto.h>
 #include <ocidl.h>   /* IConnectionPointContainer */
@@ -340,7 +341,7 @@ static const IDispatchVtbl g_sink_vtbl = {
  * ================================================================== */
 
 #define IDC_BTN_SESSION_TOGGLE 5001
-#define TOOLBAR_HEIGHT 30
+#define TOOLBAR_HEIGHT viewer_session_height(d->hwnd)
 /* Private messages for display thread */
 #define WM_DISPLAY_ENHANCE    (WM_USER + 1)
 #define WM_DISPLAY_DISCONNECT (WM_USER + 2)
@@ -351,7 +352,6 @@ struct VmDisplay {
     UINT64              vm_id;
     HWND                hwnd;          /* main display window           */
     HWND                ax_hwnd;       /* child hosting ActiveX control */
-    HWND                btn_toggle;    /* session mode toggle button    */
     volatile BOOL       running;
     BOOL                enhanced_mode; /* TRUE = EnhancedSession pipe   */
     LONG                last_connected; /* Last polled Connected state   */
@@ -362,10 +362,7 @@ struct VmDisplay {
     HINSTANCE           hInstance;
     BOOL                ole_inited;
 
-    /* Display thread */
-    HANDLE              thread;        /* dedicated thread handle       */
-
-    /* COM objects (owned by display thread) */
+    /* COM objects owned by the viewer UI thread */
     IUnknown           *rdp_control;   /* MsRdpClient10 IUnknown  */
     IDispatch          *rdp_dispatch;  /* MsRdpClient10 IDispatch */
     IUnknown           *ax_container;  /* ATL host container       */
@@ -805,18 +802,15 @@ static void display_reconnect(VmDisplay *d)
         ui_log(L"RDP reconnecting via %s...", pipe_path);
 
     /* Update button text */
-    SetWindowTextW(d->btn_toggle,
-        d->enhanced_mode ? L"Basic Session" : L"Enhanced Session");
+    viewer_session_changed(d->enhanced_mode);
 }
 
 /* ==================================================================
- * Display thread — owns the window, ActiveX control, and all COM objects.
- * The main UI thread communicates via PostMessage.
+ * Basic display on the viewer UI thread.
  * ================================================================== */
 
-static DWORD WINAPI display_thread_proc(LPVOID param)
+int vm_display_run(VmDisplay *d)
 {
-    VmDisplay *d = (VmDisplay *)param;
     wchar_t title[300], pipe_path[512];
     HRESULT hr;
     RECT rc;
@@ -856,10 +850,7 @@ static DWORD WINAPI display_thread_proc(LPVOID param)
     /* ---- Toolbar with session toggle button ---- */
 
     GetClientRect(d->hwnd, &rc);
-    d->btn_toggle = CreateWindowExW(0, L"BUTTON", L"Enhanced Session",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        4, 2, 150, TOOLBAR_HEIGHT - 4,
-        d->hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_TOGGLE, d->hInstance, NULL);
+    if (!viewer_session_bar(d->hwnd,IDC_BTN_SESSION_TOGGLE)) goto fail;
 
     /* ---- Child window to host the ActiveX RDP control ---- */
 
@@ -969,6 +960,7 @@ show_window:
 
     /* ---- Message pump (runs until WM_QUIT) ---- */
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (winui_translate(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -993,7 +985,6 @@ fail:
  * Public API
  * ================================================================== */
 
-HANDLE vm_display_thread(VmDisplay *display) { return display->thread; }
 
 void vm_display_focus(VmDisplay *display)
 {
@@ -1019,17 +1010,10 @@ VmDisplay *vm_display_create(const ViewerInfo *vm, HINSTANCE hInstance)
     d->hInstance  = hInstance;
     d->running    = TRUE;
 
-    d->thread = CreateThread(NULL, 0, display_thread_proc, d, 0, NULL);
-    if (!d->thread) {
-        ui_log(L"Error: Failed to create display thread");
-        HeapFree(GetProcessHeap(), 0, d);
-        return NULL;
-    }
-
     return d;
 }
 
-void vm_display_destroy(VmDisplay *display)
+void vm_display_request_close(VmDisplay *display)
 {
     if (!display) return;
 
@@ -1038,23 +1022,10 @@ void vm_display_destroy(VmDisplay *display)
     if (display->hwnd && IsWindow(display->hwnd))
         PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
 
-    /* Wait for the display thread, pumping messages to keep UI responsive */
-    if (display->thread) {
-        DWORD result;
-        do {
-            result = MsgWaitForMultipleObjects(
-                1, &display->thread, FALSE, INFINITE, QS_ALLINPUT);
-            if (result == WAIT_OBJECT_0 + 1) {
-                MSG msg;
-                while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-        } while (result == WAIT_OBJECT_0 + 1);
-        CloseHandle(display->thread);
-    }
+}
 
+void vm_display_destroy(VmDisplay *display)
+{
     HeapFree(GetProcessHeap(), 0, display);
 }
 
@@ -1139,6 +1110,7 @@ static LRESULT CALLBACK display_wnd_proc(
         return 0;
 
     case WM_DESTROY:
+        viewer_session_close();
         if (d) d->hwnd = NULL;
         PostQuitMessage(0);  /* Exit display thread message pump */
         return 0;

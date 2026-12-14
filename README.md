@@ -42,7 +42,8 @@ Mac features:
 - Local API, MCP server, and Python SDK
 
 Requirements:
-Windows 11 with an x64 Processor or macOS 27 or newer (M Series)
+Windows 11 with an x64 processor or macOS 27 or newer (M Series).
+The Windows manager and viewer also require the [Windows App Runtime 2.x](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads) for the architecture of the executable. Keep `Microsoft.WindowsAppRuntime.Bootstrap.dll` beside both executables.
 
 ## About App Sandbox
 
@@ -93,8 +94,8 @@ guest↔host clipboard, audio, input, and SSH run over **Hyper-V sockets**. Gues
 built by an in-repo tool with support for ext4, squashfs, qcow2, and VHDX. On macOS, App
 Sandbox uses Apple's **Virtualization.framework** (`VZVirtualMachine`, `VZMacOSInstaller`)
 over **virtio-vsock**. On Windows, Linux (Ubuntu) guests reach the GPU through a custom
-DRM/KMS kernel module (`asb_drm`), Microsoft's WSL2 `dxgkrnl`, and a custom Mesa build. The
-apps are native C / Objective-C with an HTML/JS UI (WebView2 on Windows, WKWebView on macOS).
+DRM/KMS kernel module (`asb_drm`), Microsoft's WSL2 `dxgkrnl`, and a custom Mesa build.
+The Windows manager and viewer use WinUI 3 with C++/WinRT. The macOS app uses WKWebView.
 
 Windows guests on macOS use **QEMU 11.1.3** with HVF acceleration, built from our
 public [asb-qemu fork](https://github.com/jamesstringer90/asb-qemu/tree/asb-ivshmem-11.1.3).
@@ -108,7 +109,7 @@ The default username is `user` and the default password is `test123`
 
 Want to give your old VM the new App Sandbox features? Download and run the new App Sandbox version and give your AI agent this [prompt](https://github.com/jamesstringer90/appsandbox/blob/main/VM-UPGRADE.md) to help with the upgrade
 
-[Windows] Enter fullscreen mode my right clicking the title bar and selecting borderless fullscreen mode.  To exit this mode hold your mouse up on the top of the screen for about 1 second, then you'll see an option to exit.
+On Windows, move the pointer to the top center of an IDD display to reveal the viewer toolbar. Use its fullscreen button to enter or leave fullscreen. **Viewer options** includes file transfer, clipboard sharing and the viewer log. These commands are also available from the title bar menu.
 
 On Windows, **Connect** opens the selected VM in `AppSandboxViewer.exe`. You can also start the viewer directly and choose a running VM from the list. App Sandbox must be running under the same Windows account. Closing the viewer leaves the VM running.
 

@@ -9,8 +9,6 @@ typedef struct {
     HINTERNET http,connection;
     DWORD host_pid;
     wchar_t authorization[96];
-    AsbVmId ids[ASB_MAX_VMS];
-    unsigned count;
 } Picker;
 
 /* Use the same per-user host discovery and bearer authentication as the CLI.
@@ -82,75 +80,26 @@ static wchar_t *request(Picker *p,const wchar_t *path,char *body)
     return result;
 }
 
-static void refresh(HWND dlg,Picker *p)
-{
-    HWND list=GetDlgItem(dlg,IDC_VIEWER_LIST);
-    SendMessageW(list,LB_RESETCONTENT,0,0);
-    p->count=0;
-    disconnect(p);
-    BOOL available=discover(p);
-    wchar_t *body=available?request(p,L"/v1/viewer/vms",NULL):NULL;
-    ApiJson json;
-    ApiJsonToken tokens[ASB_MAX_VMS*6+8];
-    BOOL valid=body && api_json_parse(&json,body,tokens,ARRAYSIZE(tokens));
-    int array=valid?api_json_field(&json,0,L"vms"):-1;
-    valid=array>=0 && tokens[array].type==API_JSON_ARRAY;
-    if (valid) {
-        for (int i=array+1;i<tokens[array].next && p->count<ASB_MAX_VMS;i=tokens[i].next) {
-            wchar_t id[ASB_VM_ID_TEXT_SIZE],name[256];
-            if (!api_json_string(&json,api_json_field(&json,i,L"id"),id,ARRAYSIZE(id)) ||
-                !api_json_string(&json,api_json_field(&json,i,L"name"),name,ARRAYSIZE(name))) continue;
-            AsbVmId vm=asb_vm_id_parse_w(id);
-            if (vm && SendMessageW(list,LB_ADDSTRING,0,(LPARAM)name)>=0) p->ids[p->count++]=vm;
-        }
-    }
-    free(body);
-    SetDlgItemTextW(dlg,IDC_VIEWER_STATUS,!available?L"Open App Sandbox under this Windows account, then refresh.":
-        !valid?L"Could not read the running VMs from App Sandbox.":
-        p->count?L"Choose a running VM to connect to.":L"No VMs are running. Start one in App Sandbox, then refresh.");
-    if (p->count) SendMessageW(list,LB_SETCURSEL,0,0);
-    EnableWindow(GetDlgItem(dlg,IDOK),p->count!=0);
-}
+/* The UI runs these operations serially on a worker. Tokens stay in C. */
+static Picker picker;
 
-static INT_PTR CALLBACK picker_proc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp)
+wchar_t *picker_refresh(void)
 {
-    Picker *p=(Picker *)GetWindowLongPtrW(dlg,DWLP_USER);
-    if (msg==WM_INITDIALOG) {
-        SetWindowLongPtrW(dlg,DWLP_USER,lp);
-        refresh(dlg,(Picker *)lp);
-        return TRUE;
-    }
-    if (msg!=WM_COMMAND) return FALSE;
-    switch (LOWORD(wp)) {
-    case IDCANCEL: EndDialog(dlg,IDCANCEL); return TRUE;
-    case IDC_VIEWER_REFRESH: refresh(dlg,p); return TRUE;
-    case IDC_VIEWER_LIST:
-        if (HIWORD(wp)!=LBN_DBLCLK) return FALSE;
-        /* Double-click connects to the selected row. */
-    case IDOK: {
-        int row=(int)SendDlgItemMessageW(dlg,IDC_VIEWER_LIST,LB_GETCURSEL,0,0);
-        if (row<0 || (unsigned)row>=p->count) return TRUE;
-        char id[ASB_VM_ID_TEXT_SIZE],body[128];
-        asb_vm_id_format(p->ids[row],id);
-        sprintf_s(body,sizeof(body),"{\"vmId\":\"%s\",\"pid\":%lu}",id,GetCurrentProcessId());
-        wchar_t *reply=request(p,L"/v1/viewer/attach",body);
-        if (reply) { free(reply); EndDialog(dlg,IDOK); }
-        else {
-            refresh(dlg,p);
-            SetDlgItemTextW(dlg,IDC_VIEWER_STATUS,L"Could not attach to that VM. Check its state and try again.");
-        }
-        return TRUE;
-    }
-    }
-    return FALSE;
-}
-
-DWORD viewer_pick_vm(HINSTANCE instance)
-{
-    Picker picker={0};
-    DWORD pid=0;
-    if (DialogBoxParamW(instance,MAKEINTRESOURCEW(IDD_VIEWER_PICKER),NULL,picker_proc,(LPARAM)&picker)==IDOK)
-        pid=picker.host_pid;
     disconnect(&picker);
-    return pid;
+    return discover(&picker) ? request(&picker,L"/v1/viewer/vms",NULL) : NULL;
 }
+
+DWORD picker_attach(const wchar_t *vmId)
+{
+    AsbVmId vm=asb_vm_id_parse_w(vmId);
+    if (!vm || !picker.connection) return 0;
+    char id[ASB_VM_ID_TEXT_SIZE],body[128];
+    asb_vm_id_format(vm,id);
+    sprintf_s(body,sizeof(body),"{\"vmId\":\"%s\",\"pid\":%lu}",id,GetCurrentProcessId());
+    wchar_t *reply=request(&picker,L"/v1/viewer/attach",body);
+    if (!reply) return 0;
+    free(reply);
+    return picker.host_pid;
+}
+
+void picker_disconnect(void) { disconnect(&picker); }

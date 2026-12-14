@@ -13,7 +13,8 @@ VmDisplay *vm_display_create(const ViewerInfo *vm, HINSTANCE hInstance);
 
 /* Close the display window and free resources. */
 void vm_display_focus(VmDisplay *display);
-HANDLE vm_display_thread(VmDisplay *display);
+int vm_display_run(VmDisplay *display);
+void vm_display_request_close(VmDisplay *display);
 void vm_display_destroy(VmDisplay *display);
 
 /* Check if the display window is still open. */

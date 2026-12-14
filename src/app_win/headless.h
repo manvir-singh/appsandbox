@@ -2,7 +2,7 @@
 #define HEADLESS_H
 
 #include <windows.h>
-#include "webview2_bridge.h"
+#include "host_json.h"
 
 /* Run the AppSandbox headless daemon (appsandbox.exe --headless).
    Owns the core for the process lifetime and serves a local HTTP API.

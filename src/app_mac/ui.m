@@ -1,7 +1,7 @@
 /*
  * ui.m -- JS <-> native bridge for the macOS host.
  *
- * Speaks the same action/event protocol as the Windows WebView2 bridge
+ * Speaks the same action/event protocol as the Windows manager
  * (see src/app_win/ui.c) so a single web/app.js drives both platforms.
  */
 

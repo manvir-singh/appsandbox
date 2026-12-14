@@ -1,20 +1,35 @@
 #pragma once
-#include "headless_vm.h"
+#include <windows.h>
 
+#define IDM_AUDIO_MUTE     0x1000
+#define IDM_XMIT_HOTKEYS   0x1010
+#define IDM_SHOW_LOG       0x1020
+#define IDM_MATCH_WINDOW   0x1030
+#define IDM_SHARE_CLIPBOARD 0x1040
+#define IDM_AUTO_DISPLAYS  0x1050
+#define IDM_SEND_SAS       0x1060
+#define IDM_FULLSCREEN     0x1070
+#define IDM_LOSSLESS_COMPRESSION 0x1080
+#define IDM_GAMEPADS       0x1090
+#define IDM_FILE_TRANSFER  0x10A0
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef struct AgentOverlay AgentOverlay;
-
-AgentOverlay *agent_overlay_create(HWND viewer, UINT take_control_message, UINT fullscreen_message, UINT options_message);
-void agent_overlay_viewer_options(AgentOverlay *overlay, UINT enabled, UINT checked);
-BOOL agent_overlay_open_files(AgentOverlay *,const AsbHeadlessTarget *);
-void agent_overlay_set_fullscreen(AgentOverlay *overlay, BOOL enabled);
-BOOL agent_overlay_is_ready(AgentOverlay *overlay);
+AgentOverlay *agent_overlay_create(HWND viewer, UINT controlMessage);
 void agent_overlay_destroy(AgentOverlay *overlay);
-void agent_overlay_update(AgentOverlay *overlay, int state, int x, int y,
-                          UINT frame_width, UINT frame_height, BOOL waiting, BOOL finished);
+void agent_overlay_set_fullscreen(AgentOverlay *overlay, BOOL enabled);
+void agent_overlay_context(AgentOverlay *, UINT work, const wchar_t *identity,
+                           const wchar_t *vendor, const wchar_t *model, const wchar_t *purpose);
+void agent_overlay_update(AgentOverlay *, int state, int x, int y, UINT w, UINT h, BOOL waiting, BOOL finished);
+BOOL agent_overlay_hit_test(AgentOverlay *, POINT point);
 void agent_overlay_resize(AgentOverlay *overlay);
-BOOL agent_overlay_hit_test(AgentOverlay *overlay, POINT point);
-void agent_overlay_pointer_activity(AgentOverlay *overlay);
-BOOL agent_overlay_mouse(AgentOverlay *overlay, UINT message, WPARAM keys, LPARAM position);
 void agent_overlay_cancel_input(AgentOverlay *overlay);
-UINT32 agent_overlay_work_id(AgentOverlay *overlay);
-
+void viewer_log_line(const wchar_t *message);
+void viewer_show_log(HWND window);
+void viewer_files_close(void);
+BOOL viewer_show_files(HWND viewer, const wchar_t *name, const wchar_t *os);
+#ifdef __cplusplus
+}
+#endif

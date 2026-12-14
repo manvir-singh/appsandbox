@@ -1,4 +1,5 @@
 #include "viewer_ipc.h"
+#include "winui_host.h"
 #include "vm_display.h"
 #include "vm_display_idd.h"
 #include "file_transfer.h"
@@ -88,6 +89,8 @@ void viewer_input_status(AsbInputStatus *status)
     }
 }
 
+const char *viewer_file_error(DWORD code) { return asb_file_error(code); }
+
 DWORD viewer_files(const wchar_t *op,const wchar_t *body,char **json)
 {
     ViewerRequest q={.version=VIEWER_PROTOCOL,.operation=VIEW_FILES};
@@ -130,15 +133,16 @@ static LRESULT CALLBACK control_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp)
         if (basic) vm_display_focus(basic); else vm_display_idd_focus(idd);
         return TRUE;
     case VIEWER_FULLSCREEN: return vm_display_idd_set_fullscreen(idd,!!wp);
-    case WM_CLOSE: PostQuitMessage(0); return 0;
+    case WM_CLOSE:
+        if (basic) vm_display_request_close(basic);
+        if (idd) vm_display_idd_request_close(idd);
+        return 0;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR command,int show)
+static int run_viewer(HINSTANCE instance)
 {
-    (void)previous; (void)command; (void)show;
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int argc=0;
     wchar_t **argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     DWORD host=0;
@@ -170,25 +174,29 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR command,int show
     ViewerRequest window={.operation=VIEW_WINDOW,.handle=(UINT_PTR)controller};
     if (FAILED(viewer_call(window,NULL,0)) || !SetTimer(controller,1,250,NULL)) goto failed;
     SendMessageW(controller,WM_TIMER,1,0);
-    /* The display thread may exit before it can create a window. Also check
-       for host loss when a basic-session viewer has no input traffic. */
-    HANDLE thread=basic?vm_display_thread(basic):vm_display_idd_thread(idd);
-    for (;;) {
-        DWORD wait=MsgWaitForMultipleObjects(1,&thread,FALSE,INFINITE,QS_ALLINPUT);
-        if (wait==WAIT_OBJECT_0 || wait==WAIT_FAILED) break;
-        MSG msg;
-        while (PeekMessageW(&msg,NULL,0,0,PM_REMOVE)) {
-            if (msg.message==WM_QUIT) goto done;
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-done:
+    /* Picker, controller and display share the WinUI STA. The display pump
+       dispatches heartbeat, focus and close requests as well as input. */
+    int result = basic ? vm_display_run(basic) : vm_display_idd_run(idd);
     KillTimer(controller,1);
-    if (basic) { vm_display_disconnect(basic); vm_display_destroy(basic); }
+    DestroyWindow(controller);
+    if (basic) vm_display_destroy(basic);
     if (idd) vm_display_idd_destroy(idd);
-    return 0;
+    return result;
 failed:
     MessageBoxW(NULL,L"The viewer could not connect. Check that the VM is still running and that the viewer and App Sandbox are from the same build.",L"App Sandbox Viewer",MB_ICONERROR);
     return 1;
+}
+
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,PWSTR command,int show)
+{
+    (void)previous; (void)command; (void)show;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (FAILED(OleInitialize(NULL))) return 1;
+    int result=1;
+    if (winui_start()) {
+        result=run_viewer(instance);
+        winui_stop();
+    }
+    OleUninitialize();
+    return result;
 }

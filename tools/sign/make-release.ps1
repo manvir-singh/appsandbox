@@ -249,7 +249,7 @@ Write-Host "Release version: $Version  (DriverVer $($asb.Full), source: Director
 if (-not $NoBuild) {
     $msbuild = Find-MSBuild
     Write-Host "Building $Configuration|$Platform ..."
-    & $msbuild $sln /t:Build /p:Configuration=$Configuration /p:Platform=$Platform /m /v:minimal /nologo
+    & $msbuild $sln /restore /p:RestorePackagesConfig=true /t:Build /p:Configuration=$Configuration /p:Platform=$Platform /m /v:minimal /nologo
     if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE)." }
 } else {
     Write-Host "-NoBuild: packaging existing $bin"
@@ -278,10 +278,10 @@ $signtool = Find-SignTool
 # ONE signtool call over every PE we build - app .exe/.dll AND the driver .sys/.dll in
 # bin\Release\drivers - so binaries cost a single PIN. Idempotent: files already signed by our
 # cert are skipped (re-signing a driver binary would change its bytes and break the MS catalog
-# hash on a reuse / cache-hit run). drivers-signed/_attest/_package are excluded; WebView2Loader.dll
+# hash on a reuse / cache-hit run). drivers-signed/_attest/_package are excluded; Microsoft.WindowsAppRuntime.Bootstrap.dll
 # is left as Microsoft shipped it.
-# WebView2Loader.dll and devcon.exe are Microsoft's binaries - never re-sign them with our cert.
-$msBinaries = @('WebView2Loader.dll', 'devcon.exe')
+# Microsoft.WindowsAppRuntime.Bootstrap.dll and devcon.exe are Microsoft's binaries - never re-sign them with our cert.
+$msBinaries = @('Microsoft.WindowsAppRuntime.Bootstrap.dll', 'WebView2Loader.dll', 'devcon.exe')
 $toSign = @(Get-ChildItem $bin -Recurse -Include *.exe, *.dll, *.sys | Where-Object {
     ($_.Name -notin $msBinaries) -and
     ($_.FullName -notmatch '\\(drivers-signed|_attest|_package)\\') -and
@@ -360,9 +360,8 @@ if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 # Explicit allowlist (not "copy everything minus excludes"): the root holds ONLY the host app +
-# its direct deps; the guest binaries ship under resources\, the signed drivers under drivers\,
-# the web UI under web\.
-$rootBins = @('AppSandbox.exe', 'AppSandboxViewer.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll')
+# its dependencies. Guest binaries ship under resources\ and signed drivers under drivers\.
+$rootBins = @('AppSandbox.exe', 'AppSandboxViewer.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'Microsoft.WindowsAppRuntime.Bootstrap.dll')
 if ($Platform -eq 'x64') { $rootBins += 'appsandbox-cuda-updater.exe' }
 foreach ($b in $rootBins) {
     $src = Join-Path $bin $b
@@ -370,9 +369,9 @@ foreach ($b in $rootBins) {
     Copy-Item $src (Join-Path $stage $b) -Force
 }
 
-# The drivers\, resources\ and web\ subfolders are shipped whole, minus symbols/intermediates
+# The drivers\ and resources\ subfolders are shipped whole, minus symbols/intermediates
 # and the test .cer (the drivers are MS-signed; devcon.exe is Microsoft's and stays).
-foreach ($sub in @('resources', 'drivers', 'web')) {
+foreach ($sub in @('resources', 'drivers')) {
     $srcSub = Join-Path $bin $sub
     if (-not (Test-Path $srcSub)) { throw "Missing required folder $sub under $bin." }
     robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer | Out-Null
@@ -430,11 +429,11 @@ Write-Host "Guest upgrade package: $upgradeZip"
 # Tripwire: the signed drivers come from the deposit (not the build) - fail loudly if any
 # expected artifact is missing rather than shipping a partial zip.
 $required = @(
-    'AppSandbox.exe', 'AppSandboxViewer.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll',
+    'AppSandbox.exe', 'AppSandboxViewer.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'Microsoft.WindowsAppRuntime.Bootstrap.dll',
     'drivers\AppSandboxVDD.dll', 'drivers\AppSandboxVDD.inf', 'drivers\AppSandboxVDD.cat',
     'drivers\AppSandboxVAD.sys', 'drivers\AppSandboxVAD.inf', 'drivers\AppSandboxVAD.cat',
     'drivers\AppSandboxSHM.sys', 'drivers\AppSandboxSHM.inf', 'drivers\AppSandboxSHM.cat',
-    'drivers\devcon.exe', 'resources', 'web', $upgradeZip,
+    'drivers\devcon.exe', 'resources', $upgradeZip,
     'headless-api\asb.py', 'headless-api\README.md', 'headless-api\examples', 'headless-api\tests'
 )
 if ($Platform -eq 'x64') {
@@ -456,7 +455,7 @@ Write-Host ("--- {0} files, {1} MB ---`n" -f $files.Count, $mb)
 $zip = Join-Path $bin ("AppSandbox-{0}-{1}-{2}.zip" -f $Version, $OS, $Platform.ToLower())
 if (Test-Path $zip) { Remove-Item $zip -Force }
 # Flat layout: the items sit at the zip root (file.zip\AppSandbox.exe, file.zip\drivers\...),
-# with the drivers\ / resources\ / web\ subfolders preserved - no extra parent folder.
+# with the drivers\ / resources\ subfolders preserved - no extra parent folder.
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
 Remove-Item $stageRoot -Recurse -Force
 

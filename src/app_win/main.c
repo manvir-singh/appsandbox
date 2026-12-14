@@ -2,6 +2,7 @@
 #include <ole2.h>
 #include <stdio.h>
 #include "ui.h"
+#include "winui_host.h"
 #include "headless.h"
 #include "../backend_win/gpu_broker.h"
 
@@ -19,7 +20,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
     /* Per-monitor DPI awareness (Windows 10 1703+) */
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    /* Initialize OLE/COM (required for WebView2) */
+    /* Initialize the UI thread as an STA */
     OleInitialize(NULL);
 
     /* Headless daemon mode: appsandbox.exe --headless
@@ -49,20 +50,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
         }
     }
 
-    /* Create main window */
+    if (!winui_start()) { OleUninitialize(); return 1; }
     hwnd = ui_create_main_window(hInstance, nCmdShow);
     if (!hwnd) {
         MessageBoxW(NULL, L"Failed to create main window.", L"App Sandbox", MB_ICONERROR);
+        winui_stop();
         OleUninitialize();
         return 1;
     }
 
     /* Message loop */
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (winui_translate(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    winui_stop();
     OleUninitialize();
     return (int)msg.wParam;
 }

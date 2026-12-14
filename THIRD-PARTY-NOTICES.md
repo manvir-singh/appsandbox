@@ -80,6 +80,10 @@ SOFTWARE.
   <https://learn.microsoft.com/en-us/legal/windows-sdk/>.
 - **Copyright:** Copyright (c) Microsoft Corporation.
 
+## Microsoft Windows App SDK
+
+The Windows executables use WinUI 3. The release includes Microsoft's unmodified Windows App Runtime bootstrap DLL from [Microsoft.WindowsAppSDK.Foundation](https://www.nuget.org/packages/Microsoft.WindowsAppSDK.Foundation/2.7.2). The restored package includes the Microsoft Windows App SDK license terms in `license.txt`.
+
 ## vendor/webview2/ — Microsoft Edge WebView2 SDK
 
 - **License:** Microsoft Software License Terms — Microsoft Edge WebView2 SDK

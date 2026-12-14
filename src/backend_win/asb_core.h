@@ -4,7 +4,7 @@
  * Provides VM orchestration (create, start, stop, delete), snapshot management,
  * persistence, template scanning, and headless display access.
  *
- * Used by the AppSandbox WebView2 UI and external consumers.
+ * Used by the AppSandbox WinUI frontend and external consumers.
  */
 
 #ifndef ASB_CORE_H

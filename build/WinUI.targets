@@ -1,0 +1,45 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Only the two desktop executables consume WinUI. Generate projections with
+       the installed Windows SDK, keeping the C projects and their entry points. -->
+  <PropertyGroup>
+    <AsbRoot>$(MSBuildThisFileDirectory)..\</AsbRoot>
+    <AsbPackages>$(MSBuildThisFileDirectory)..\packages\</AsbPackages>
+    <AsbAppSdkVersion>2.7.2</AsbAppSdkVersion>
+    <AsbFoundation>$(AsbPackages)Microsoft.WindowsAppSDK.Foundation.$(AsbAppSdkVersion)</AsbFoundation>
+    <AsbUi>$(AsbPackages)Microsoft.WindowsAppSDK.InteractiveExperiences.$(AsbAppSdkVersion)</AsbUi>
+    <AsbXaml>$(AsbPackages)Microsoft.WindowsAppSDK.WinUI.$(AsbAppSdkVersion)</AsbXaml>
+    <AsbWebMetadata>$(AsbPackages)Microsoft.Web.WebView2.1.0.3719.77\lib\Microsoft.Web.WebView2.Core.winmd</AsbWebMetadata>
+    <AsbProjection>$(IntDir)winui-$(AsbAppSdkVersion)-$(TargetPlatformVersion)</AsbProjection>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(AsbRoot)packages.config" />
+    <ClInclude Include="$(AsbRoot)src\app_win\winui_host.h" />
+    <ClInclude Include="$(AsbRoot)src\app_win\winui_controls.h" />
+    <ClCompile Include="$(AsbRoot)src\app_win\winui_host.cpp;@(AsbWinUIFile)">
+      <CompileAs>CompileAsCpp</CompileAs>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalOptions>/bigobj /utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(AsbProjection);$(AsbUi)\include;$(AsbFoundation)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <!-- WebView2.Core is referenced by WinUI metadata only. -->
+    <AsbMetadata Include="$(AsbUi)\metadata\10.0.18362.0\*.winmd;$(AsbXaml)\metadata\*.winmd;$(AsbWebMetadata);$(AsbFoundation)\metadata\*.winmd" />
+  </ItemGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <AdditionalDependencies>$(AsbFoundation)\lib\native\$(Platform)\Microsoft.WindowsAppRuntime.Bootstrap.lib;$(AsbUi)\lib\native\$(Platform)\Microsoft.UI.Dispatching.lib;windowsapp.lib;comctl32.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>Microsoft.UI.Windowing.Core.dll;Microsoft.WindowsAppRuntime.Bootstrap.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="AsbGenerateWinUI" BeforeTargets="ClCompile"
+          Inputs="$(MSBuildThisFileFullPath);@(AsbMetadata)" Outputs="$(AsbProjection)\winrt\Microsoft.UI.Xaml.h">
+    <Error Condition="!Exists('$(AsbXaml)\metadata\Microsoft.UI.Xaml.winmd')" Text="Restore packages first with msbuild AppSandbox.sln /t:Restore /p:RestorePackagesConfig=true" />
+    <MakeDir Directories="$(AsbProjection)" />
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(TargetPlatformVersion)\x64\cppwinrt.exe&quot; -input &quot;$(AsbXaml)\metadata&quot; -input &quot;$(AsbUi)\metadata\10.0.18362.0&quot; -input &quot;$(AsbWebMetadata)&quot; -input &quot;$(AsbFoundation)\metadata&quot; -reference &quot;$(WindowsSdkDir)UnionMetadata\$(TargetPlatformVersion)\Windows.winmd&quot; -output &quot;$(AsbProjection)&quot;" />
+  </Target>
+  <Target Name="AsbStageBootstrap" AfterTargets="Build">
+    <Copy SourceFiles="$(AsbFoundation)\runtimes\win-$(Platform)\native\Microsoft.WindowsAppRuntime.Bootstrap.dll"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

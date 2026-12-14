@@ -33,7 +33,7 @@
       <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
       <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreaded</RuntimeLibrary>
       <PreprocessorDefinitions>_WINDOWS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(ProjectDir)src;$(ProjectDir)src\core;$(ProjectDir)src\app_win;$(ProjectDir)src\backend_win;$(ProjectDir)vendor\webview2;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)src;$(ProjectDir)src\core;$(ProjectDir)src\app_win;$(ProjectDir)src\backend_win;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -44,15 +44,15 @@
   <ItemGroup>
     <ClCompile Include="src\app_win\viewer_main.c" />
     <ClCompile Include="src\app_win\viewer_picker.c" />
-    <ClCompile Include="src\app_win\webview2_bridge.c" />
+    <AsbWinUIFile Include="src\app_win\viewer_ui.cpp" />
+    <AsbWinUIFile Include="src\app_win\files_ui.cpp" />
     <ClCompile Include="src\backend_win\vm_display.c" />
     <ClCompile Include="src\backend_win\vm_display_idd.c" />
-    <ClCompile Include="src\backend_win\agent_overlay.c" />
-    <ClCompile Include="src\backend_win\file_explorer.c" />
     <ClCompile Include="src\core\api_json.c" />
     <ClInclude Include="src\app_win\viewer_ipc.h" />
     <ResourceCompile Include="src\app_win\viewer.rc" />
     <ProjectReference Include="AppSandboxCore.vcxproj"><Project>{1A2B3C4D-5E6F-7890-ABCD-111222333444}</Project></ProjectReference>
   </ItemGroup>
+  <Import Project="build\WinUI.targets" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

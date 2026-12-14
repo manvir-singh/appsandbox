@@ -18,7 +18,7 @@
 #include "ui.h"
 #include "asb_events.h"
 #include "asb_core.h"          /* full API incl. internal VmInstance */
-#include "webview2_bridge.h"   /* json_get_string/int/bool for request bodies */
+#include "host_json.h"   /* json_get_string/int/bool for request bodies */
 #include "prereq.h"            /* prereq_check_all -> VirtualMachinePlatform check */
 #include "viewer_ipc.h"
 #include "agent_version.h"

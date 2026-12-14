@@ -46,6 +46,7 @@
 #include "hcs_vm.h"
 #include "ui.h"
 #include "resource.h"
+#include "winui_host.h"
 #include "viewer_ipc.h"
 #include "agent_overlay.h"
 #include "headless_vm.h"
@@ -342,8 +343,6 @@ struct VmDisplayIdd {
     BOOL           cursor_visible;  /* guest cursor visibility */
 
     /* Debug log window (separate top-level window) */
-    HWND           log_hwnd;        /* top-level log window */
-    HWND           log_list_hwnd;   /* listbox inside log window */
 
     /* Clipboard (extracted to vm_clipboard.c) */
     VmClipboard      clipboard;
@@ -356,13 +355,11 @@ struct VmDisplayIdd {
 
     /* Threads */
     HANDLE         recv_thread;
-    HANDLE         window_thread;
 };
 
 /* ---- Forward declarations ---- */
 
 static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
-static DWORD WINAPI     idd_window_thread_proc(LPVOID param);
 static DWORD WINAPI     idd_recv_thread_proc(LPVOID param);
 static void d3d_resize_swap_chain(VmDisplayIdd *d, DXGI_FORMAT format);
 static void d3d_render_frame(VmDisplayIdd *d);
@@ -378,20 +375,9 @@ static void idd_update_display_size(VmDisplayIdd *d, BOOL follow);
 /* ---- Window class ---- */
 
 static const wchar_t *IDD_DISPLAY_CLASS = L"AppSandboxIddDisplay";
-static const wchar_t *IDD_LOG_CLASS     = L"AppSandboxIddLog";
 
 /* System menu command IDs — must be < 0xF000 and have low 4 bits clear */
-#define IDM_AUDIO_MUTE     0x1000
-#define IDM_XMIT_HOTKEYS   0x1010
-#define IDM_SHOW_LOG       0x1020
-#define IDM_MATCH_WINDOW   0x1030
-#define IDM_SHARE_CLIPBOARD 0x1040
-#define IDM_AUTO_DISPLAYS  0x1050
-#define IDM_SEND_SAS       0x1060
-#define IDM_FULLSCREEN     0x1070
-#define IDM_LOSSLESS_COMPRESSION 0x1080
-#define IDM_GAMEPADS       0x1090
-#define IDM_FILE_TRANSFER  0x10A0
+#define WM_IDD_LOG_LINE (WM_USER + 109)
 /* Order matches the data-option indices in the fullscreen viewer menu. */
 static const UINT g_viewer_commands[] = {
     IDM_SEND_SAS, IDM_MATCH_WINDOW, IDM_SHARE_CLIPBOARD,
@@ -399,97 +385,8 @@ static const UINT g_viewer_commands[] = {
     IDM_FILE_TRANSFER
 };
 static BOOL g_idd_class_registered;
-static WNDPROC g_orig_listbox_proc;
 static SRWLOCK g_mouse_capture_lock = SRWLOCK_INIT;
 static HWND g_mouse_capture_hwnd;
-
-/* Listbox subclass — handles Ctrl+A / Ctrl+C */
-static LRESULT CALLBACK idd_log_listbox_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    if (msg == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        if (wp == 'C') {
-            LRESULT sel_count = SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0);
-            if (sel_count > 0) {
-                int *indices = (int *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)sel_count * sizeof(int));
-                if (indices) {
-                    LRESULT i;
-                    SIZE_T total = 0;
-                    wchar_t *text;
-                    SendMessageW(hwnd, LB_GETSELITEMS, (WPARAM)sel_count, (LPARAM)indices);
-                    for (i = 0; i < sel_count; i++)
-                        total += (SIZE_T)SendMessageW(hwnd, LB_GETTEXTLEN, (WPARAM)indices[i], 0) + 2;
-                    total++;
-                    text = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total * sizeof(wchar_t));
-                    if (text) {
-                        wchar_t *p = text;
-                        for (i = 0; i < sel_count; i++) {
-                            LRESULT len = SendMessageW(hwnd, LB_GETTEXT, (WPARAM)indices[i], (LPARAM)p);
-                            p += len;
-                            *p++ = L'\r'; *p++ = L'\n';
-                        }
-                        if (OpenClipboard(hwnd)) {
-                            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(p - text + 1) * sizeof(wchar_t));
-                            if (hMem) {
-                                void *dst = GlobalLock(hMem);
-                                if (dst) {
-                                    memcpy(dst, text, (SIZE_T)(p - text + 1) * sizeof(wchar_t));
-                                    GlobalUnlock(hMem);
-                                    EmptyClipboard();
-                                    SetClipboardData(CF_UNICODETEXT, hMem);
-                                } else {
-                                    GlobalFree(hMem);
-                                }
-                            }
-                            CloseClipboard();
-                        }
-                        HeapFree(GetProcessHeap(), 0, text);
-                    }
-                    HeapFree(GetProcessHeap(), 0, indices);
-                }
-            }
-            return 0;
-        }
-        if (wp == 'A') {
-            LRESULT cnt = SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
-            SendMessageW(hwnd, LB_SELITEMRANGE, TRUE, MAKELPARAM(0, (WORD)(cnt - 1)));
-            return 0;
-        }
-    }
-    return CallWindowProcW(g_orig_listbox_proc, hwnd, msg, wp, lp);
-}
-
-/* Log window proc — resizes listbox child to fill the window */
-static LRESULT CALLBACK idd_log_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    static HBRUSH s_dark_brush = NULL;
-
-    switch (msg) {
-    case WM_SIZE: {
-        HWND list = GetDlgItem(hwnd, IDC_LOG_LIST);
-        if (list) {
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            MoveWindow(list, 0, 0, rc.right, rc.bottom, TRUE);
-        }
-        return 0;
-    }
-    case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
-        /* Match AppSandbox #log-panel: --ctrl-bg #2d2d2d, text #ccc */
-        HDC hdc = (HDC)wp;
-        SetTextColor(hdc, RGB(204, 204, 204));
-        SetBkColor(hdc, RGB(45, 45, 45));
-        if (!s_dark_brush) s_dark_brush = CreateSolidBrush(RGB(45, 45, 45));
-        return (LRESULT)s_dark_brush;
-    }
-    case WM_CLOSE:
-        /* Just hide — the main IDD window owns the lifecycle */
-        ShowWindow(hwnd, SW_HIDE);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
 
 static void ensure_idd_class(HINSTANCE hInst)
 {
@@ -507,18 +404,6 @@ static void ensure_idd_class(HINSTANCE hInst)
     wc.lpszClassName = IDD_DISPLAY_CLASS;
     RegisterClassExW(&wc);
 
-    /* Separate log window — dark background to match AppSandbox main window */
-    ZeroMemory(&wc, sizeof(wc));
-    wc.cbSize        = sizeof(wc);
-    wc.lpfnWndProc   = idd_log_proc;
-    wc.hInstance     = hInst;
-    wc.hIcon         = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPSANDBOX));
-    wc.hIconSm       = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APPSANDBOX));
-    wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(30, 30, 30));
-    wc.lpszClassName = IDD_LOG_CLASS;
-    RegisterClassExW(&wc);
-
     g_idd_class_registered = TRUE;
 }
 
@@ -530,25 +415,13 @@ static void idd_log(VmDisplayIdd *d, const wchar_t *fmt, ...)
 {
     wchar_t buf[512];
     va_list ap;
-    LRESULT count;
-
-    if (!d || !d->log_list_hwnd || d->stop) return;
+    if (!d || !d->hwnd || d->stop) return;
 
     va_start(ap, fmt);
     vswprintf_s(buf, 512, fmt, ap);
     va_end(ap);
 
-    count = SendMessageW(d->log_list_hwnd, LB_ADDSTRING, 0, (LPARAM)buf);
-
-    /* Trim old entries */
-    while (count > MAX_LOG_LINES) {
-        SendMessageW(d->log_list_hwnd, LB_DELETESTRING, 0, 0);
-        count--;
-    }
-
-    /* Scroll to bottom and force repaint even when not focused */
-    SendMessageW(d->log_list_hwnd, LB_SETTOPINDEX, (WPARAM)(count - 1), 0);
-    UpdateWindow(d->log_list_hwnd);
+    SendMessageW(d->hwnd, WM_IDD_LOG_LINE, 0, (LPARAM)buf);
 }
 
 static BOOL idd_can_toggle_compression(VmDisplayIdd *d)
@@ -750,6 +623,7 @@ static void idd_poll_gamepads(VmDisplayIdd *d)
                   !d->input_menu_active && !d->input_sizing && !IsIconic(d->hwnd) &&
                   GetForegroundWindow() == d->hwnd && d->agent_control != ASB_CONTROL_AGENT;
 
+    active = active && GetFocus()==d->hwnd;
     if (d->gamepads_disabled || (active && idd_gamepad_snapshot(states, &connected)))
         forward = states;
 
@@ -989,7 +863,7 @@ static LRESULT CALLBACK idd_ll_keyboard_proc(int code, WPARAM wp, LPARAM lp)
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         BOOL up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
         BOOL ext = (k->flags & LLKHF_EXTENDED) != 0;
-        BOOL focused = d->input_focused && GetForegroundWindow() == d->hwnd;
+        BOOL focused = d->input_focused && GetFocus()==d->hwnd && GetForegroundWindow() == d->hwnd;
         if (d->keyboard_version != INPUT_KEYBOARD_VERSION) {
             if (focused && d->transmit_hotkeys) {
                 idd_forward_key(d, k->vkCode, k->scanCode, ext, up);
@@ -1212,6 +1086,8 @@ static void idd_poll_mouse_position(VmDisplayIdd *d)
     if (disconnected) idd_cancel_mouse_sync(d);
     else if (received) idd_resume_absolute_mouse(d,&position_reply);
     else if (d->mouse_sync_pending && now>=d->mouse_sync_deadline) idd_resume_absolute_mouse(d,NULL);
+    if (!finished && d->agent_overlay)
+        agent_overlay_context(d->agent_overlay,status.work_id,status.identity,status.vendor,status.model,status.purpose);
     if (changed && d->agent_overlay) {
         UINT size=(UINT)InterlockedCompareExchange(&d->rendered_size,0,0);
         agent_overlay_update(d->agent_overlay,d->agent_control,d->agent_x,d->agent_y,
@@ -3324,9 +3200,8 @@ static DWORD WINAPI idd_recv_thread_proc(LPVOID param)
  * Window thread — creates window, initializes D3D11, runs message pump
  * ================================================================== */
 
-static DWORD WINAPI idd_window_thread_proc(LPVOID param)
+int vm_display_idd_run(VmDisplayIdd *d)
 {
-    VmDisplayIdd *d = (VmDisplayIdd *)param;
     wchar_t title[300];
     MSG msg;
     HRESULT apartment = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -3393,47 +3268,13 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
     BringWindowToTop(d->hwnd);
     SetForegroundWindow(d->hwnd);
 
-    /* Separate top-level log window */
-    {
-        wchar_t log_title[300];
-        HFONT font;
-        swprintf_s(log_title, 300, L"%s - IDD Log", d->vm_name);
-
-        /* Created hidden — shown on demand via the "Show Log" system-menu item. */
-        d->log_hwnd = CreateWindowExW(
-            0, L"AppSandboxIddLog", log_title,
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL,
-            CW_USEDEFAULT, CW_USEDEFAULT, LOG_WINDOW_W, LOG_WINDOW_H,
-            NULL, NULL, d->hInstance, NULL);
-
-        if (d->log_hwnd) {
-            /* Dark mode title bar to match AppSandbox main window */
-            BOOL dark = TRUE;
-            DwmSetWindowAttribute(d->log_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-
-            /* Fill the log window with a listbox */
-            RECT lrc;
-            GetClientRect(d->log_hwnd, &lrc);
-            d->log_list_hwnd = CreateWindowExW(
-                0, L"LISTBOX", NULL,
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_EXTENDEDSEL | LBS_HASSTRINGS,
-                0, 0, lrc.right, lrc.bottom,
-                d->log_hwnd, (HMENU)(INT_PTR)IDC_LOG_LIST, d->hInstance, NULL);
-
-            /* Subclass the listbox so Ctrl+A / Ctrl+C work when it has focus */
-            if (d->log_list_hwnd)
-                g_orig_listbox_proc = (WNDPROC)SetWindowLongPtrW(
-                    d->log_list_hwnd, GWLP_WNDPROC, (LONG_PTR)idd_log_listbox_proc);
-
-            font = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                               FIXED_PITCH | FF_MODERN, L"Consolas");
-            if (font && d->log_list_hwnd)
-                SendMessageW(d->log_list_hwnd, WM_SETFONT, (WPARAM)font, TRUE);
-        }
-        idd_log(d, L"IDD display started.");
+    d->agent_overlay = agent_overlay_create(d->hwnd,WM_IDD_TAKE_CONTROL);
+    if (!d->agent_overlay) {
+        DestroyWindow(d->hwnd);
+        if (SUCCEEDED(apartment)) CoUninitialize();
+        return 1;
     }
+    idd_log(d, L"IDD display started.");
 
     /* Initialize D3D11 */
     if (!d3d_init(d)) {
@@ -3443,8 +3284,6 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         d->shared_disabled = TRUE;
         d->render_retry_at = GetTickCount64() + 1000;
     }
-    if (SUCCEEDED(apartment))
-        d->agent_overlay = agent_overlay_create(d->hwnd,WM_IDD_TAKE_CONTROL,WM_IDD_FULLSCREEN,WM_IDD_VIEWER_OPTIONS);
 
     /* Start the recv thread now that the window and D3D11 are ready */
     d->shared_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -3484,6 +3323,7 @@ static DWORD WINAPI idd_window_thread_proc(LPVOID param)
         PostMessageW(d->hwnd, WM_CLOSE, 0, 0);
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (winui_translate(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -3515,7 +3355,7 @@ static BOOL idd_fit_fullscreen(VmDisplayIdd *d,HMONITOR target)
 static BOOL idd_set_fullscreen(VmDisplayIdd *d,BOOL enabled)
 {
     if (d->fullscreen==enabled) return TRUE;
-    if (enabled && !agent_overlay_is_ready(d->agent_overlay)) return FALSE;
+    if (enabled && !d->agent_overlay) return FALSE;
     if (enabled) {
         d->windowed_placement.length=sizeof(d->windowed_placement);
         if (!GetWindowPlacement(d->hwnd,&d->windowed_placement)) return FALSE;
@@ -3556,7 +3396,7 @@ static void idd_viewer_option_state(VmDisplayIdd *d,UINT *enabled,UINT *checked)
         (d->shared_front>=0 || d->shared_pending>=0)) *enabled|=2;
     if (idd_can_toggle_compression(d)) *enabled|=32;
     if (d->gamepad_supported) *enabled|=64;
-    if (agent_overlay_is_ready(d->agent_overlay) && info.files) *enabled|=128;
+    if (d->agent_overlay && info.files) *enabled|=128;
     if (d->size_mode==DISPLAY_SIZE_WINDOW) *checked|=2;
     if (d->share_clipboard) *checked|=4;
     if (d->transmit_hotkeys) *checked|=8;
@@ -3579,8 +3419,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     d = (VmDisplayIdd *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 
-    if (d && (msg==WM_MOUSEMOVE || msg==WM_NCMOUSEMOVE)) agent_overlay_pointer_activity(d->agent_overlay);
-    if (d && !d->mouse_buttons && agent_overlay_mouse(d->agent_overlay, msg, wp, lp)) return 0;
 
     if (d && d->mouse_sync_pending &&
         (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
@@ -3588,19 +3426,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         idd_resume_absolute_mouse(d, NULL);
 
     switch (msg) {
+    case WM_IDD_LOG_LINE:
+        viewer_log_line((const wchar_t *)lp);
+        return 0;
     case WM_IDD_VIEWER_OPTIONS:
         if (d && wp == (WPARAM)-1)
             EnableMenuItem(GetSystemMenu(hwnd, FALSE), IDM_LOSSLESS_COMPRESSION,
                            MF_BYCOMMAND | (idd_can_toggle_compression(d) ? MF_ENABLED : MF_GRAYED));
-        if (d && d->fullscreen) {
-            UINT enabled=0,checked=0;
-            idd_viewer_option_state(d,&enabled,&checked);
-            if (wp<ARRAYSIZE(g_viewer_commands) && (enabled&(1u<<wp))) {
-                SendMessageW(hwnd,WM_SYSCOMMAND,g_viewer_commands[wp],0);
-                idd_viewer_option_state(d,&enabled,&checked);
-            }
-            agent_overlay_viewer_options(d->agent_overlay,enabled,checked);
-        }
         return 0;
     case WM_IDD_FULLSCREEN:
         return d && idd_set_fullscreen(d,!!wp);
@@ -3622,7 +3454,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 CheckMenuItem(menu,g_viewer_commands[i],MF_BYCOMMAND | ((checked&(1u<<i))?MF_CHECKED:MF_UNCHECKED));
             }
             EnableMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND |
-                (agent_overlay_is_ready(d->agent_overlay)?MF_ENABLED:MF_GRAYED));
+                (d->agent_overlay?MF_ENABLED:MF_GRAYED));
             CheckMenuItem(menu,IDM_FULLSCREEN,MF_BYCOMMAND | (d->fullscreen?MF_CHECKED:MF_UNCHECKED));
             if (!_wcsicmp(d->os_type, L"Windows")) {
                 ViewerInfo info;
@@ -3636,10 +3468,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (d && (wp & 0xFFF0) == IDM_FILE_TRANSFER) {
             ViewerInfo info;
             if (!viewer_info(&info) || !info.files) return 0;
-            AsbHeadlessTarget target={0};target.id=d->vm_id;target.runtime=d->runtime_id;
-            wcscpy_s(target.name,ARRAYSIZE(target.name),d->vm_name);
-            wcscpy_s(target.os_type,ARRAYSIZE(target.os_type),d->os_type);
-            if (!agent_overlay_open_files(d->agent_overlay,&target))
+            if (!viewer_show_files(hwnd,d->vm_name,d->os_type))
                 MessageBoxW(hwnd,L"The file explorer is unavailable.",L"App Sandbox",MB_OK|MB_ICONERROR);
             return 0;
         }
@@ -3730,17 +3559,7 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (d && (wp & 0xFFF0) == IDM_SHOW_LOG) {
-            /* Reveal the log window (hidden by default). Closing it via its
-               own [X] just hides it again (see idd_log_proc WM_CLOSE), so
-               this item can re-open it any number of times. */
-            if (d->log_hwnd && IsWindow(d->log_hwnd)) {
-                if (IsIconic(d->log_hwnd))
-                    ShowWindow(d->log_hwnd, SW_RESTORE);
-                else
-                    ShowWindow(d->log_hwnd, SW_SHOW);
-                BringWindowToTop(d->log_hwnd);
-                SetForegroundWindow(d->log_hwnd);
-            }
+            viewer_show_log(hwnd);
             return 0;
         }
         break;
@@ -3793,11 +3612,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
             d->open = FALSE;
 
-            /* Close the separate log window */
-            if (d->log_hwnd && IsWindow(d->log_hwnd))
-                DestroyWindow(d->log_hwnd);
-            d->log_hwnd = NULL;
-            d->log_list_hwnd = NULL;
 
             /* Clean up D3D11 */
             agent_overlay_destroy(d->agent_overlay);
@@ -4214,7 +4028,6 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
  * Public API
  * ================================================================== */
 
-HANDLE vm_display_idd_thread(VmDisplayIdd *d) { return d->window_thread; }
 
 
 VmDisplayIdd *vm_display_idd_create(const ViewerInfo *vm, HINSTANCE hInstance)
@@ -4267,17 +4080,13 @@ VmDisplayIdd *vm_display_idd_create(const ViewerInfo *vm, HINSTANCE hInstance)
     InitializeCriticalSection(&d->frame_cs);
     InitializeConditionVariable(&d->gpu_refresh_done);
 
-    /* Start the window thread (which will then start the recv thread) */
-    d->window_thread = CreateThread(NULL, 0, idd_window_thread_proc, d, 0, NULL);
-    if (!d->window_thread) {
-        ui_log(L"IDD: Failed to create window thread.");
-        DeleteCriticalSection(&d->frame_cs);
-        HeapFree(GetProcessHeap(), 0, d->frame_buf);
-        HeapFree(GetProcessHeap(), 0, d);
-        return NULL;
-    }
-
     return d;
+}
+
+void vm_display_idd_request_close(VmDisplayIdd *display)
+{
+    display->stop = TRUE;
+    if (display->hwnd) PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
 }
 
 void vm_display_idd_destroy(VmDisplayIdd *display)
@@ -4300,11 +4109,6 @@ void vm_display_idd_destroy(VmDisplayIdd *display)
     if (display->hwnd && IsWindow(display->hwnd))
         PostMessageW(display->hwnd, WM_CLOSE, 0, 0);
 
-    /* Wait for window thread (pumping messages to stay responsive) */
-    if (display->window_thread) {
-        idd_join_thread(display->window_thread);
-        CloseHandle(display->window_thread);
-    }
 
     /* recv_thread is cleaned up by WM_CLOSE handler, but guard just in case */
     if (display->recv_thread) {

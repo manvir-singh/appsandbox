@@ -10,7 +10,8 @@ typedef struct VmDisplayIdd VmDisplayIdd;
    and renders received frames via D3D11. */
 VmDisplayIdd *vm_display_idd_create(const ViewerInfo *vm, HINSTANCE hInstance);
 
-HANDLE vm_display_idd_thread(VmDisplayIdd *display);
+int vm_display_idd_run(VmDisplayIdd *display);
+void vm_display_idd_request_close(VmDisplayIdd *display);
 void vm_display_idd_destroy(VmDisplayIdd *display);
 BOOL vm_display_idd_is_open(VmDisplayIdd *display);
 BOOL vm_display_idd_is_fullscreen(VmDisplayIdd *display);
